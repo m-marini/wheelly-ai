@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wheelly-ai"
+version = "0.1.0"
+description = "Gymnasium simulator and PyTorch RL training for the Wheelly robot"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "gymnasium",
+    "numpy",
+    "onnx",
+    "onnxruntime",
+    "pyyaml",
+    "tensorboard",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pygame-ce",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

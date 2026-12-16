@@ -1,0 +1,69 @@
+# ==========================================
+# Python & Ambienti Virtuali
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ==========================================
+# Cache di Test, Linter & Type Checker
+# ==========================================
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ==========================================
+# PyTorch, Checkpoint RL, Modelli ONNX & Log
+# ==========================================
+checkpoints/
+exports/
+runs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.pb
+
+# ==========================================
+# Jupyter Notebooks (es. lanciatori Colab locali)
+# ==========================================
+.ipynb_checkpoints/
+
+# ==========================================
+# IDE & Sistema Operativo (VS Code, WSL, Windows)
+# ==========================================
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
