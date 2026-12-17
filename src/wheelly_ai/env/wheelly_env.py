@@ -20,6 +20,7 @@ class WheellyEnv(gym.Env):
         dt: float = 0.1,                      # low-level physics & safety loop step [s] (100 ms -> 10 Hz)
         telemetry_period: float = 0.5,        # telemetry transmission interval [s] (500 ms -> 2 Hz)
         inference_period: float = 1.0,        # high-level policy / command watchdog timeout [s] (1000 ms -> 1 Hz)
+        aruco_miss_threshold: int = 5,        # consecutive missed camera frames when looking directly at a landmark before forgetting
         max_steps: int = 400,                 # maximum number of inference/decision cycles
         render_mode: str | None = None,
     ):
@@ -29,6 +30,7 @@ class WheellyEnv(gym.Env):
         self.num_aruco_markers = num_aruco_markers
         self.goal_marker_id = goal_marker_id
         self.front_lidar_stop_dist = front_lidar_stop_dist
+        self.aruco_miss_threshold = max(1, int(aruco_miss_threshold))
 
         # Multi-rate timing configuration:
         # - Physics & safety blocks: 100 ms (10 Hz)
@@ -90,19 +92,23 @@ class WheellyEnv(gym.Env):
         #   "id": int,
         #   "x": float,             # refined world X position [m]
         #   "y": float,             # refined world Y position [m]
-        #   "var": float,           # positional uncertainty variance [m^2] (decreases with observations)
+        #   "var": float,           # positional uncertainty variance [m^2]
         #   "rel_angle": float,     # last observed angle relative to camera optical axis [rad]
         #   "last_seen_time": float,# simulation timestamp [s]
-        #   "seen_count": int,      # number of 10 Hz frames the marker was observed
+        #   "seen_count": int,      # number of positive 10 Hz frames
+        #   "miss_count": int,      # consecutive negative observations when expected inside FOV
         #   "visible_now": bool,    # True if seen in the latest substep
         # }
         self.detected_aruco_memory: dict[int, dict] = {}
         self.cycle_aruco_detections: dict[int, float] = {}
+        self.cycle_forgotten_markers: list[int] = []
 
         # Watchdog state: if no command is refreshed within 1000 ms, robot halts and centres head to front (0 rad)
         self.command_received_this_cycle: bool = False
         self.watchdog_triggered: bool = False
 
+        # Window / simulation termination flag on pygame.QUIT
+        self.quit_requested: bool = False
         self.window = None
         self.clock = None
 
@@ -152,25 +158,22 @@ class WheellyEnv(gym.Env):
         sim_time: float,
     ) -> list[tuple[int, float]]:
         """
-        Detect ArUco markers at the current 10 Hz substep and fuse each observation into
-        its unique 1-to-1 landmark entry (assuming strictly one physical marker per ID).
-        Uses inverse-variance Kalman-like weighting based on observation distance so closer
-        sightings lock the landmark's global position with high precision.
+        Update persistent 1-to-1 ArUco landmark memory using both positive detections
+        (inverse-variance Kalman weighting) and negative observations:
+        if a memorised marker's estimated (x, y) lies cleanly inside the camera's
+        active FOV cone (with a safety margin from FOV edges), within range, and has an
+        unobstructed line of sight, yet is NOT detected, increment `miss_count`.
+        Once `miss_count >= aruco_miss_threshold`, purge the marker from memory.
         """
         detections = self.sensors.detect_aruco(
             x, y, theta, head_angle, self.aruco_markers, self.obstacles
         )
         visible_ids = {m_id for m_id, _ in detections}
 
-        for entry in self.detected_aruco_memory.values():
-            entry["visible_now"] = False
-
-        if not detections:
-            return detections
-
         cx, cy, cam_angle = self.sensors.get_camera_world_pose(x, y, theta, head_angle)
         marker_lookup = {int(row[0]): (float(row[1]), float(row[2])) for row in self.aruco_markers}
 
+        # 1. Positive updates
         for m_id, rel_angle in detections:
             mx, my = marker_lookup[m_id]
             est_dist = float(np.hypot(mx - cx, my - cy))
@@ -178,12 +181,10 @@ class WheellyEnv(gym.Env):
             est_x = cx + est_dist * float(np.cos(world_bearing))
             est_y = cy + est_dist * float(np.sin(world_bearing))
 
-            # Measurement variance grows quadratically with camera-to-marker range
             obs_var = max(1e-4, 0.01 * (est_dist ** 2))
 
             if m_id in self.detected_aruco_memory:
                 rec = self.detected_aruco_memory[m_id]
-                # 1-to-1 Bayesian / Kalman fusion for unique landmark ID
                 prior_var = float(rec["var"])
                 kalman_gain = prior_var / (prior_var + obs_var)
                 rec["x"] = float(rec["x"]) + kalman_gain * (est_x - float(rec["x"]))
@@ -192,6 +193,7 @@ class WheellyEnv(gym.Env):
                 rec["rel_angle"] = rel_angle
                 rec["last_seen_time"] = sim_time
                 rec["seen_count"] += 1
+                rec["miss_count"] = 0
                 rec["visible_now"] = True
             else:
                 self.detected_aruco_memory[m_id] = {
@@ -202,13 +204,43 @@ class WheellyEnv(gym.Env):
                     "rel_angle": rel_angle,
                     "last_seen_time": sim_time,
                     "seen_count": 1,
+                    "miss_count": 0,
                     "visible_now": True,
                 }
 
             self.cycle_aruco_detections[m_id] = rel_angle
 
+        # 2. Negative observation pruning for memorised markers not seen in this frame
+        fov_inner_margin = float(np.deg2rad(3.0))  # avoid false misses right on the FOV boundary
+        range_inner_margin = 0.10                  # 10 cm margin inside max_aruco_range
+        to_forget: list[int] = []
+
         for m_id, entry in self.detected_aruco_memory.items():
-            entry["visible_now"] = m_id in visible_ids
+            if m_id in visible_ids:
+                entry["visible_now"] = True
+                continue
+
+            entry["visible_now"] = False
+            est_x, est_y = float(entry["x"]), float(entry["y"])
+            dx, dy = est_x - cx, est_y - cy
+            expected_dist = float(np.hypot(dx, dy))
+
+            # Check if the landmark's estimated position is squarely inside the camera's visibility cone
+            if 0.05 <= expected_dist <= (self.sensors.max_aruco_range - range_inner_margin):
+                expected_bearing = float(np.arctan2(dy, dx))
+                expected_rel_angle = float((expected_bearing - cam_angle + np.pi) % (2 * np.pi) - np.pi)
+
+                if abs(expected_rel_angle) <= max(0.0, self.sensors.camera_half_fov - fov_inner_margin):
+                    # Only count as a negative observation if line of sight is NOT blocked by an obstacle
+                    if not self.sensors._is_line_occluded(cx, cy, est_x, est_y, self.obstacles):
+                        entry["miss_count"] += 1
+                        if entry["miss_count"] >= self.aruco_miss_threshold:
+                            to_forget.append(m_id)
+
+        for m_id in to_forget:
+            del self.detected_aruco_memory[m_id]
+            if m_id not in self.cycle_forgotten_markers:
+                self.cycle_forgotten_markers.append(m_id)
 
         return detections
 
@@ -250,6 +282,7 @@ class WheellyEnv(gym.Env):
                 "last_seen_time": float(entry["last_seen_time"]),
                 "age_s": round(max(0.0, sim_time - float(entry["last_seen_time"])), 2),
                 "seen_count": int(entry["seen_count"]),
+                "miss_count": int(entry["miss_count"]),
                 "visible_now": bool(entry["visible_now"]),
             }
         return result
@@ -365,10 +398,12 @@ class WheellyEnv(gym.Env):
         super().reset(seed=seed)
         self.current_step = 0
         self.physics_substep = 0
+        self.quit_requested = False
         self.mapper.reset()
         self.controller.reset()
         self.detected_aruco_memory.clear()
         self.cycle_aruco_detections.clear()
+        self.cycle_forgotten_markers.clear()
         self.command_received_this_cycle = False
         self.watchdog_triggered = False
 
@@ -485,7 +520,7 @@ class WheellyEnv(gym.Env):
         else:
             self.telemetry_updated = False
 
-        if self.render_mode == "human":
+        if self.render_mode == "human" and not self.quit_requested:
             self.render()
 
         return collision, front_bumper, rear_bumper, lidar_obs
@@ -496,9 +531,11 @@ class WheellyEnv(gym.Env):
         Watchdog behaviour:
         - If neither a raw `action` nor a `set_command()` call was received for this 1000 ms cycle,
           the robot automatically triggers `HALT` and centres the turret to 0.0 rad (front).
+        - If the user closes the Pygame window, `quit_requested` is set and the episode terminates cleanly.
         """
         self.current_step += 1
         self.cycle_aruco_detections.clear()
+        self.cycle_forgotten_markers.clear()
 
         has_new_raw_action = (not use_controller) and (action is not None)
         has_new_command = self.command_received_this_cycle
@@ -550,6 +587,9 @@ class WheellyEnv(gym.Env):
             any_front_bumper = any_front_bumper or front_bumper
             any_rear_bumper = any_rear_bumper or rear_bumper
 
+            if self.quit_requested:
+                break
+
             dist_now = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
             if dist_now < (self.physics.robot_radius + 0.25):
                 goal_reached = True
@@ -566,7 +606,7 @@ class WheellyEnv(gym.Env):
         if goal_reached:
             reward += 25.0
 
-        terminated = bool(goal_reached)
+        terminated = bool(goal_reached or self.quit_requested)
         truncated = bool(self.current_step >= self.max_steps)
         sim_time = round(self.physics_substep * self.dt, 6)
 
@@ -574,6 +614,7 @@ class WheellyEnv(gym.Env):
             "sim_time": sim_time,
             "inference_step": self.current_step,
             "physics_substep": self.physics_substep,
+            "quit_requested": self.quit_requested,
             "watchdog_triggered": self.watchdog_triggered,
             "telemetry_updated": self.telemetry_updated,
             "telemetry_age_ms": round((sim_time - self.last_telemetry_time) * 1000.0, 1),
@@ -588,6 +629,7 @@ class WheellyEnv(gym.Env):
             "head_control_state": self.controller.head_control_state,
             "head_action_done": self.controller.head_action_done,
             "aruco_detections_cycle": list(self.cycle_aruco_detections.items()),
+            "aruco_forgotten_cycle": list(self.cycle_forgotten_markers),
             "aruco_memory": self.get_memorised_aruco_dict(),
             "occupancy_map": self.mapper.get_probability_map(),
         }
@@ -602,9 +644,16 @@ class WheellyEnv(gym.Env):
             pygame.init()
             pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Inference + Unique ArUco)")
+            pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Inference + NegObs)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
+
+        # Handle window close (X button) cleanly
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self.quit_requested = True
+                self.close()
+                return
 
         # Render discovered occupancy grid as background shading
         prob_map = self.mapper.get_probability_map()
@@ -660,7 +709,7 @@ class WheellyEnv(gym.Env):
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_left, 1)
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_right, 1)
 
-        # Render unique ArUco markers: purple = visible now, blue = memorised, grey = undiscovered
+        # Render unique ArUco markers: purple = visible now, blue = memorised, grey = undiscovered/forgotten
         detected_ids = {
             m_id for m_id, _ in self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         }
@@ -750,7 +799,6 @@ class WheellyEnv(gym.Env):
         self.window.blit(hud_surf, (8, 8))
 
         pygame.display.flip()
-        pygame.event.pump()
         self.clock.tick(self.metadata["render_fps"])
 
     def close(self):
