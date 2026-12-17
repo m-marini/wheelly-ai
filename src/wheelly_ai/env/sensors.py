@@ -1,15 +1,21 @@
 import numpy as np
 
+
 class SensorSuite:
     def __init__(
         self,
-        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),
+        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),  # 2 diametrically opposed rays
         max_lidar_range: float = 2.0,
         grid_size: int = 69,
-        grid_resolution: float = 0.20,
+        grid_resolution: float = 0.20,  # 20 cm per cell (13.8 m x 13.8 m window)
         robot_radius: float = 0.18,
         head_offset: tuple[float, float] = (0.08, 0.0),
-        lidar_radius: float = 0.015,  # 1.5 cm dal centro della testa lungo la direzione di ciascun raggio
+        lidar_radius: float = 0.015,    # 1.5 cm from head centre along each ray direction
+        camera_offset: float = 0.015,   # 1.5 cm forward from head centre along head heading
+        camera_fov: float = float(np.deg2rad(60.0)),  # 60 deg total horizontal FOV (+/- 30 deg)
+        max_aruco_range: float = 2.0,   # 2.0 m detection sensitivity
+        max_aruco_markers: int = 8,     # fixed buffer size for RL observation space
+        max_aruco_id: int = 50,         # ID normalisation bound
         bumper_margin: float = 0.005,
         bumper_deadzone: float = float(np.deg2rad(3)),
     ):
@@ -19,9 +25,17 @@ class SensorSuite:
         self.grid_size = grid_size
         self.grid_resolution = grid_resolution
 
+        # Head, LiDAR, and camera geometry
         self.robot_radius = robot_radius
         self.head_offset = np.array(head_offset, dtype=np.float32)
         self.lidar_radius = lidar_radius
+        self.camera_offset = camera_offset
+        self.camera_half_fov = 0.5 * camera_fov
+        self.max_aruco_range = max_aruco_range
+        self.max_aruco_markers = max_aruco_markers
+        self.max_aruco_id = max_aruco_id
+
+        # 6-bumper layout -> 2 aggregated channels (front, rear)
         self.bumper_margin = bumper_margin
         self.front_bumper_centers = np.deg2rad([0.0, 60.0, -60.0]).astype(np.float32)
         self.rear_bumper_centers = np.deg2rad([180.0, 120.0, -120.0]).astype(np.float32)
@@ -33,17 +47,31 @@ class SensorSuite:
         self.local_grid_pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
 
     def get_head_world_pos(self, x: float, y: float, theta: float) -> tuple[float, float]:
+        """Compute the head centre coordinates (hx, hy) in the global frame."""
         c, s = np.cos(theta), np.sin(theta)
         hx = x + self.head_offset[0] * c - self.head_offset[1] * s
         hy = y + self.head_offset[0] * s + self.head_offset[1] * c
         return float(hx), float(hy)
 
+    def get_camera_world_pose(
+        self, x: float, y: float, theta: float, head_angle: float
+    ) -> tuple[float, float, float]:
+        """
+        Compute camera position (cx, cy) 1.5 cm forward from the head centre
+        and its global optical axis angle.
+        """
+        hx, hy = self.get_head_world_pos(x, y, theta)
+        cam_angle = float((theta + head_angle + np.pi) % (2 * np.pi) - np.pi)
+        cx = hx + self.camera_offset * float(np.cos(cam_angle))
+        cy = hy + self.camera_offset * float(np.sin(cam_angle))
+        return cx, cy, cam_angle
+
     def get_lidar_origins(
         self, x: float, y: float, theta: float, head_angle: float
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Restituisce (ox, oy, rel_angles, world_angles) per ciascuno dei 2 LiDAR
-        montati a distanza lidar_radius (1.5 cm) dal centro della testa.
+        Return (ox, oy, rel_angles, world_angles) for each of the 2 LiDARs
+        mounted at lidar_radius (1.5 cm) from the head centre.
         """
         hx, hy = self.get_head_world_pos(x, y, theta)
         rel_angles = head_angle + self.ray_offsets
@@ -53,9 +81,105 @@ class SensorSuite:
         oy = hy + self.lidar_radius * np.sin(world_angles)
         return ox, oy, rel_angles, world_angles
 
+    def _is_line_occluded(
+        self, x0: float, y0: float, x1: float, y1: float, obstacles: np.ndarray
+    ) -> bool:
+        """Check whether the line of sight between (x0, y0) and (x1, y1) intersects any AABB obstacle."""
+        if len(obstacles) == 0:
+            return False
+
+        dx = x1 - x0
+        dy = y1 - y0
+        dist = float(np.hypot(dx, dy))
+        if dist < 1e-8:
+            return False
+
+        dir_x, dir_y = dx / dist, dy / dist
+        inv_dx = 1.0 / dir_x if abs(dir_x) > 1e-8 else 1e8
+        inv_dy = 1.0 / dir_y if abs(dir_y) > 1e-8 else 1e8
+
+        t1 = (obstacles[:, 0] - x0) * inv_dx
+        t2 = (obstacles[:, 2] - x0) * inv_dx
+        t3 = (obstacles[:, 1] - y0) * inv_dy
+        t4 = (obstacles[:, 3] - y0) * inv_dy
+
+        tmin = np.maximum(np.minimum(t1, t2), np.minimum(t3, t4))
+        tmax = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
+
+        hit = (tmax >= 0.0) & (tmin <= tmax) & (tmin >= 0.0) & (tmin < dist)
+        return bool(np.any(hit))
+
+    def detect_aruco(
+        self,
+        x: float,
+        y: float,
+        theta: float,
+        head_angle: float,
+        aruco_markers: np.ndarray,
+        obstacles: np.ndarray,
+    ) -> list[tuple[int, float]]:
+        """
+        Raw ArUco detector.
+        aruco_markers: array of shape (N, 3) with columns [marker_id, mx, my].
+        Return a list of (marker_id, rel_angle_rad) sorted by distance for markers within
+        2.0 m range, +/- 30 deg camera FOV, and unobstructed line of sight.
+        """
+        if len(aruco_markers) == 0:
+            return []
+
+        cx, cy, cam_angle = self.get_camera_world_pose(x, y, theta, head_angle)
+        detections: list[tuple[float, int, float]] = []
+
+        for row in aruco_markers:
+            marker_id = int(row[0])
+            mx, my = float(row[1]), float(row[2])
+            dx, dy = mx - cx, my - cy
+            dist = float(np.hypot(dx, dy))
+
+            if dist > self.max_aruco_range or dist < 1e-6:
+                continue
+
+            world_bearing = float(np.arctan2(dy, dx))
+            rel_angle = float((world_bearing - cam_angle + np.pi) % (2 * np.pi) - np.pi)
+
+            if abs(rel_angle) <= self.camera_half_fov:
+                if not self._is_line_occluded(cx, cy, mx, my, obstacles):
+                    detections.append((dist, marker_id, rel_angle))
+
+        detections.sort(key=lambda item: item[0])
+        return [(m_id, angle) for _, m_id, angle in detections]
+
+    def compute_aruco_obs(
+        self,
+        x: float,
+        y: float,
+        theta: float,
+        head_angle: float,
+        aruco_markers: np.ndarray,
+        obstacles: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Fixed-size observation array of shape (max_aruco_markers, 3) in float32:
+        each row is [is_detected (0/1), marker_id_norm, rel_angle_norm] where
+        rel_angle_norm = rel_angle / half_fov in [-1, 1].
+        """
+        obs = np.zeros((self.max_aruco_markers, 3), dtype=np.float32)
+        detections = self.detect_aruco(x, y, theta, head_angle, aruco_markers, obstacles)
+
+        for idx, (marker_id, rel_angle) in enumerate(detections[: self.max_aruco_markers]):
+            obs[idx, 0] = 1.0
+            obs[idx, 1] = float(np.clip(marker_id / max(1, self.max_aruco_id), 0.0, 1.0))
+            obs[idx, 2] = float(np.clip(rel_angle / self.camera_half_fov, -1.0, 1.0))
+
+        return obs
+
     def compute_bumpers(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
+        """
+        Simulate 6 mechanical bumpers (3 front, 3 rear) around the perimeter.
+        Return a 2-element float32 vector: [front_bumper, rear_bumper] with values 0.0 or 1.0.
+        """
         r_eff = self.robot_radius + self.bumper_margin
         contact_angles = []
 
@@ -96,7 +220,8 @@ class SensorSuite:
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
         """
-        Calcola i raggi a partire dai singoli emettitori (ox, oy) a 1.5 cm dal centro testa.
+        Cast rays from the individual emitters (ox, oy) offset by 1.5 cm from the head centre.
+        Return: for each of the 2 rays -> [dist_norm, sin(rel_angle), cos(rel_angle)]
         """
         ox, oy, rel_angles, world_angles = self.get_lidar_origins(x, y, theta, head_angle)
 
@@ -114,7 +239,7 @@ class SensorSuite:
         inv_dx = np.where(np.abs(dx) > 1e-8, 1.0 / dx, 1e8)[:, None]
         inv_dy = np.where(np.abs(dy) > 1e-8, 1.0 / dy, 1e8)[:, None]
 
-        # Ogni raggio parte dal proprio sensore (ox[i], oy[i])
+        # Each ray originates from its own sensor position (ox[i], oy[i])
         t1 = (all_boxes[None, :, 0] - ox[:, None]) * inv_dx
         t2 = (all_boxes[None, :, 2] - ox[:, None]) * inv_dx
         t3 = (all_boxes[None, :, 1] - oy[:, None]) * inv_dy
@@ -162,6 +287,10 @@ class SensorSuite:
         max_head_angle: float,
         world_size: float,
     ) -> np.ndarray:
+        """
+        Return a 10-element float32 vector:
+        [v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal), front_bumper, rear_bumper]
+        """
         x, y, theta, v, w, head_angle = state
         dx, dy = goal[0] - x, goal[1] - y
         dist = np.hypot(dx, dy)

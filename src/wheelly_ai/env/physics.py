@@ -1,5 +1,6 @@
 import numpy as np
 
+
 class RobotPhysics:
     def __init__(
         self,

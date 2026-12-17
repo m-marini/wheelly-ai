@@ -4,13 +4,24 @@ import numpy as np
 from .physics import RobotPhysics
 from .sensors import SensorSuite
 
+
 class WheellyEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 30}
 
-    def __init__(self, world_size: float = 14.0, num_obstacles: int = 8, max_steps: int = 400, render_mode: str | None = None):
+    def __init__(
+        self,
+        world_size: float = 14.0,
+        num_obstacles: int = 8,
+        num_aruco_markers: int = 4,
+        goal_marker_id: int | None = None,
+        max_steps: int = 400,
+        render_mode: str | None = None,
+    ):
         super().__init__()
         self.world_size = world_size
         self.num_obstacles = num_obstacles
+        self.num_aruco_markers = num_aruco_markers
+        self.goal_marker_id = goal_marker_id
         self.max_steps = max_steps
         self.render_mode = render_mode
 
@@ -18,6 +29,7 @@ class WheellyEnv(gym.Env):
         self.sensors = SensorSuite(
             robot_radius=self.physics.robot_radius,
             head_offset=tuple(self.physics.head_offset),
+            max_aruco_markers=max(1, num_aruco_markers),
             bumper_margin=self.physics.bumper_margin,
             bumper_deadzone=self.physics.bumper_deadzone,
         )
@@ -25,12 +37,55 @@ class WheellyEnv(gym.Env):
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),
+            "aruco": spaces.Box(-1.0, 1.0, shape=(self.sensors.max_aruco_markers, 3), dtype=np.float32),
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),  # 8 + 2 bumpers (front, rear)
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
         self.window = None
         self.clock = None
+        self.font = None
+
+    def _spawn_aruco_markers(self) -> np.ndarray:
+        """
+        Spawn ArUco markers in collision-free positions across the arena.
+        If goal_marker_id is specified, that marker is placed directly at the goal position,
+        while the remaining markers act as spatial landmarks across the environment.
+        Returns an array of shape (N, 3) with columns [marker_id, mx, my].
+        """
+        if self.num_aruco_markers <= 0:
+            return np.zeros((0, 3), dtype=np.float32)
+
+        marker_list: list[list[float]] = []
+        used_ids: set[int] = set()
+
+        # Place dedicated goal marker if configured
+        if self.goal_marker_id is not None:
+            g_id = int(self.goal_marker_id)
+            marker_list.append([float(g_id), float(self.goal[0]), float(self.goal[1])])
+            used_ids.add(g_id)
+
+        remaining = self.num_aruco_markers - len(marker_list)
+        if remaining > 0:
+            available_ids = [i for i in range(1, self.sensors.max_aruco_id + 1) if i not in used_ids]
+            chosen_ids = self.np_random.choice(available_ids, size=remaining, replace=False)
+
+            min_clearance = self.physics.robot_radius + 0.15
+            for m_id in chosen_ids:
+                for _ in range(500):
+                    mx, my = self.np_random.uniform(0.6, self.world_size - 0.6, size=2)
+                    # Ensure marker is not inside obstacles or walls
+                    if self.physics.check_collision(float(mx), float(my), self.obstacles, self.world_size):
+                        continue
+                    # Keep markers well separated from each other and from the spawn point
+                    if np.hypot(mx - self.state[0], my - self.state[1]) < 0.8:
+                        continue
+                    if any(np.hypot(mx - m[1], my - m[2]) < min_clearance for m in marker_list):
+                        continue
+                    marker_list.append([float(m_id), float(mx), float(my)])
+                    break
+
+        return np.array(marker_list, dtype=np.float32).reshape(-1, 3)
 
     def reset(self, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
@@ -51,14 +106,21 @@ class WheellyEnv(gym.Env):
                 if np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]) > 2.5:
                     break
 
+        # Allow custom marker layout via options["aruco_markers"] or generate automatically
+        if options is not None and "aruco_markers" in options:
+            self.aruco_markers = np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
+        else:
+            self.aruco_markers = self._spawn_aruco_markers()
+
         self.prev_dist = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
-        return self._get_obs(), {}
+        return self._get_obs(), {"aruco_markers": self.aruco_markers.copy()}
 
     def _get_obs(self):
         x, y, theta, _, _, head_angle = self.state
         return {
             "grid": self.sensors.compute_local_grid(x, y, theta, self.obstacles, self.goal, self.world_size),
             "lidar": self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size),
+            "aruco": self.sensors.compute_aruco_obs(x, y, theta, head_angle, self.aruco_markers, self.obstacles),
             "telemetry": self.sensors.compute_telemetry(
                 self.state, self.goal, self.obstacles,
                 self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
@@ -69,22 +131,29 @@ class WheellyEnv(gym.Env):
         self.current_step += 1
         prev_state = self.state.copy()
         next_state = self.physics.step(self.state, action)
-        x, y, theta, _, _, _ = next_state
+        x, y, theta, _, _, head_angle = next_state
 
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
         collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
 
+        # On impact, block translation and dissipate linear momentum whilst keeping rotation and bumper contact
         if collision:
             self.state = np.array(
-                [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4], next_state[5]],
+                [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4] * 0.5, next_state[5]],
                 dtype=np.float32,
             )
-            x, y, theta = float(self.state[0]), float(self.state[1]), float(self.state[2])
+            x, y, theta, head_angle = (
+                float(self.state[0]),
+                float(self.state[1]),
+                float(self.state[2]),
+                float(self.state[5]),
+            )
             dist = self.prev_dist
         else:
             self.state = next_state
 
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         bumper_hit = front_bumper or rear_bumper
         goal_reached = dist < (self.physics.robot_radius + 0.25)
 
@@ -92,7 +161,7 @@ class WheellyEnv(gym.Env):
         self.prev_dist = dist
 
         if collision or bumper_hit:
-            reward -= 2.0
+            reward -= 2.0  # Penalty for collision/rubbing without terminating the episode
         if goal_reached:
             reward += 25.0
 
@@ -106,6 +175,7 @@ class WheellyEnv(gym.Env):
             "is_success": goal_reached,
             "front_bumper": front_bumper,
             "rear_bumper": rear_bumper,
+            "aruco_detections": aruco_detections,  # list of (marker_id, angle_rad)
         }
         return self._get_obs(), reward, terminated, truncated, info
 
@@ -117,8 +187,9 @@ class WheellyEnv(gym.Env):
         if self.window is None:
             pygame.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (2-Ray Offset Turret + 6-Bumper)")
+            pygame.display.set_caption("Wheelly Simulator")
             self.clock = pygame.time.Clock()
+            self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
         self.window.fill((240, 240, 245))
 
@@ -129,13 +200,49 @@ class WheellyEnv(gym.Env):
             )
             pygame.draw.rect(self.window, (60, 65, 75), rect)
 
-        pygame.draw.circle(self.window, (40, 180, 99), (int(self.goal[0] * scale), int(self.goal[1] * scale)), int(0.25 * scale))
+        pygame.draw.circle(
+            self.window, (40, 180, 99),
+            (int(self.goal[0] * scale), int(self.goal[1] * scale)),
+            int(0.25 * scale),
+        )
 
         x, y, theta, _, _, head_angle = self.state
         hx, hy = self.physics.get_head_world_pos(x, y, theta)
         hrx, hry = int(hx * scale), int(hy * scale)
 
-        # Raggi lidar disegnati dai rispettivi emettitori a 1.5 cm dal centro testa
+        # Render camera FOV cone (60 deg, 2.0 m) from camera position 1.5 cm ahead of head centre
+        cx, cy, cam_angle = self.sensors.get_camera_world_pose(x, y, theta, head_angle)
+        cam_px = (int(cx * scale), int(cy * scale))
+        fov_left = cam_angle + self.sensors.camera_half_fov
+        fov_right = cam_angle - self.sensors.camera_half_fov
+        p_left = (
+            int((cx + self.sensors.max_aruco_range * np.cos(fov_left)) * scale),
+            int((cy + self.sensors.max_aruco_range * np.sin(fov_left)) * scale),
+        )
+        p_right = (
+            int((cx + self.sensors.max_aruco_range * np.cos(fov_right)) * scale),
+            int((cy + self.sensors.max_aruco_range * np.sin(fov_right)) * scale),
+        )
+        pygame.draw.line(self.window, (155, 89, 182), cam_px, p_left, 1)
+        pygame.draw.line(self.window, (155, 89, 182), cam_px, p_right, 1)
+
+        # Render ArUco markers with ID labels (highlighted in purple when detected)
+        detected_ids = {
+            m_id for m_id, _ in self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
+        }
+        for m_id, mx, my in self.aruco_markers:
+            m_pos = (int(mx * scale), int(my * scale))
+            is_seen = int(m_id) in detected_ids
+            m_col = (142, 68, 173) if is_seen else (127, 140, 141)
+            pygame.draw.rect(self.window, m_col, pygame.Rect(m_pos[0] - 6, m_pos[1] - 6, 12, 12))
+            pygame.draw.rect(self.window, (255, 255, 255), pygame.Rect(m_pos[0] - 6, m_pos[1] - 6, 12, 12), 1)
+            if self.font is not None:
+                label = self.font.render(f"#{int(m_id)}", True, m_col)
+                self.window.blit(label, (m_pos[0] + 8, m_pos[1] - 6))
+            if is_seen:
+                pygame.draw.line(self.window, (155, 89, 182), cam_px, m_pos, 2)
+
+        # Draw LiDAR rays starting from their respective emitters 1.5 cm from the head centre
         ox, oy, _, ray_world_angles = self.sensors.get_lidar_origins(x, y, theta, head_angle)
         lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         for idx, (dist_norm, _, _) in enumerate(lidar):
@@ -149,11 +256,11 @@ class WheellyEnv(gym.Env):
                 (int(ex * scale), int(ey * scale)), 2,
             )
 
-
         rx, ry = int(x * scale), int(y * scale)
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
 
+        # Render bumper activation state (front and rear arcs highlighted in red when triggered)
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
         if front_bumper:
@@ -161,13 +268,13 @@ class WheellyEnv(gym.Env):
         if rear_bumper:
             pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta + np.pi / 2, -theta + 3 * np.pi / 2, 4)
 
-        # Orientamento corpo (linea bianca dal centro)
+        # Body heading indicator (white line from chassis centre)
         pygame.draw.line(
             self.window, (255, 255, 255), (rx, ry),
             (int((x + 0.25 * np.cos(theta)) * scale), int((y + 0.25 * np.sin(theta)) * scale)), 3,
         )
 
-        # Torretta/testa decentrata (pallino + puntatore giallo da (hx, hy))
+        # Offset turret/head (yellow dot and pointer from (hx, hy))
         pygame.draw.circle(self.window, (241, 196, 15), (hrx, hry), 4)
         pygame.draw.line(
             self.window, (241, 196, 15), (hrx, hry),
