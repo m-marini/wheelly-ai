@@ -15,12 +15,16 @@ class WheellyEnv(gym.Env):
         self.render_mode = render_mode
 
         self.physics = RobotPhysics()
-        self.sensors = SensorSuite()
+        self.sensors = SensorSuite(
+            robot_radius=self.physics.robot_radius,
+            bumper_margin=self.physics.bumper_margin,
+            bumper_deadzone=self.physics.bumper_deadzone,
+        )
 
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(8,), dtype=np.float32),
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),  # 8 + 2 bumper (front, rear)
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
@@ -55,34 +59,55 @@ class WheellyEnv(gym.Env):
             "grid": self.sensors.compute_local_grid(x, y, theta, self.obstacles, self.goal, self.world_size),
             "lidar": self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size),
             "telemetry": self.sensors.compute_telemetry(
-                self.state, self.goal, self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
+                self.state, self.goal, self.obstacles,
+                self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
             ),
         }
 
     def step(self, action):
         self.current_step += 1
-        self.state = self.physics.step(self.state, action)
-        x, y, _, _, _, _ = self.state
+        prev_state = self.state.copy()
+        next_state = self.physics.step(self.state, action)
+        x, y, theta, _, _, _ = next_state
 
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
         collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
+
+        # Se c'è compenetrazione, blocca la traslazione ma mantiene rotazione e attivazione bumper a filo
+        if collision:
+            self.state = np.array(
+                [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4], next_state[5]],
+                dtype=np.float32,
+            )
+            x, y, theta = float(self.state[0]), float(self.state[1]), float(self.state[2])
+            dist = self.prev_dist
+        else:
+            self.state = next_state
+
+        front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        bumper_hit = front_bumper or rear_bumper
         goal_reached = dist < (self.physics.robot_radius + 0.25)
 
         reward = (self.prev_dist - dist) * 2.0 - 0.01
         self.prev_dist = dist
 
-        if collision:
-            reward -= 15.0
-        elif goal_reached:
+        if collision or bumper_hit:
+            reward -= 2.0  # Penalità per urto/sfregamento senza terminare l'episodio
+        if goal_reached:
             reward += 25.0
 
-        terminated = bool(collision or goal_reached)
+        terminated = bool(goal_reached)
         truncated = bool(self.current_step >= self.max_steps)
 
         if self.render_mode == "human":
             self.render()
 
-        return self._get_obs(), reward, terminated, truncated, {"is_success": goal_reached}
+        info = {
+            "is_success": goal_reached,
+            "front_bumper": front_bumper,
+            "rear_bumper": rear_bumper,
+        }
+        return self._get_obs(), reward, terminated, truncated, info
 
     def render(self):
         import pygame
@@ -92,7 +117,7 @@ class WheellyEnv(gym.Env):
         if self.window is None:
             pygame.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (2-Ray Turret Lidar)")
+            pygame.display.set_caption("Wheelly Simulator (2-Ray Turret Lidar + 6-Bumper)")
             self.clock = pygame.time.Clock()
 
         self.window.fill((240, 240, 245))
@@ -122,6 +147,15 @@ class WheellyEnv(gym.Env):
         rx, ry = int(x * scale), int(y * scale)
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
+
+        # Visualizzazione stato bumper (archi frontale e posteriore in rosso se attivi)
+        front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
+        if front_bumper:
+            pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta - np.pi / 2, -theta + np.pi / 2, 4)
+        if rear_bumper:
+            pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta + np.pi / 2, -theta + 3 * np.pi / 2, 4)
+
         pygame.draw.line(
             self.window, (255, 255, 255), (rx, ry),
             (int((x + 0.25 * np.cos(theta)) * scale), int((y + 0.25 * np.sin(theta)) * scale)), 3,

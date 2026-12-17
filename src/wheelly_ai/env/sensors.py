@@ -7,6 +7,9 @@ class SensorSuite:
         max_lidar_range: float = 2.0,
         grid_size: int = 69,
         grid_resolution: float = 0.20,  # 20 cm per cella (finestra 13.8m x 13.8m)
+        robot_radius: float = 0.18,
+        bumper_margin: float = 0.005,
+        bumper_deadzone: float = float(np.deg2rad(3)),
     ):
         self.ray_offsets = np.array(ray_offsets, dtype=np.float32)
         self.num_rays = len(self.ray_offsets)
@@ -14,10 +17,60 @@ class SensorSuite:
         self.grid_size = grid_size
         self.grid_resolution = grid_resolution
 
+        # Configurazione 6 bumper -> 2 segnali (fronte, retro)
+        self.robot_radius = robot_radius
+        self.bumper_margin = bumper_margin
+        self.front_bumper_centers = np.deg2rad([0.0, 60.0, -60.0]).astype(np.float32)
+        self.rear_bumper_centers = np.deg2rad([180.0, 120.0, -120.0]).astype(np.float32)
+        self.bumper_half_arc = float((np.pi / 6.0) - bumper_deadzone)
+
         half = (grid_size - 1) / 2.0
         coords = (np.arange(grid_size, dtype=np.float32) - half) * grid_resolution
         gx, gy = np.meshgrid(coords, coords, indexing="ij")
         self.local_grid_pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+
+    def compute_bumpers(
+        self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
+    ) -> np.ndarray:
+        """
+        Simula 6 bumper meccanici (3 frontali, 3 posteriori) attorno al perimetro.
+        Restituisce vettore di 2 float32: [front_bumper, rear_bumper] con valori 0.0 o 1.0.
+        """
+        r_eff = self.robot_radius + self.bumper_margin
+        contact_angles = []
+
+        if x - r_eff <= 0.0:
+            contact_angles.append(np.pi)
+        if x + r_eff >= world_size:
+            contact_angles.append(0.0)
+        if y - r_eff <= 0.0:
+            contact_angles.append(-np.pi / 2)
+        if y + r_eff >= world_size:
+            contact_angles.append(np.pi / 2)
+
+        if len(obstacles) > 0:
+            closest_x = np.clip(x, obstacles[:, 0], obstacles[:, 2])
+            closest_y = np.clip(y, obstacles[:, 1], obstacles[:, 3])
+            dx = closest_x - x
+            dy = closest_y - y
+            dist_sq = dx ** 2 + dy ** 2
+
+            hit_mask = dist_sq <= r_eff ** 2
+            if np.any(hit_mask):
+                contact_angles.extend(np.arctan2(dy[hit_mask], dx[hit_mask]).tolist())
+
+        if not contact_angles:
+            return np.array([0.0, 0.0], dtype=np.float32)
+
+        rel_angles = (np.array(contact_angles, dtype=np.float32) - theta + np.pi) % (2 * np.pi) - np.pi
+
+        front_diffs = (rel_angles[:, None] - self.front_bumper_centers[None, :] + np.pi) % (2 * np.pi) - np.pi
+        front_hit = float(np.any(np.abs(front_diffs) <= self.bumper_half_arc))
+
+        rear_diffs = (rel_angles[:, None] - self.rear_bumper_centers[None, :] + np.pi) % (2 * np.pi) - np.pi
+        rear_hit = float(np.any(np.abs(rear_diffs) <= self.bumper_half_arc))
+
+        return np.array([front_hit, rear_hit], dtype=np.float32)
 
     def compute_lidar(
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
@@ -83,19 +136,21 @@ class SensorSuite:
         self,
         state: np.ndarray,
         goal: np.ndarray,
+        obstacles: np.ndarray,
         max_v: float,
         max_w: float,
         max_head_angle: float,
         world_size: float,
     ) -> np.ndarray:
         """
-        Restituisce vettore di 8 float32:
-        [v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal)]
+        Restituisce vettore di 10 float32:
+        [v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal), front_bumper, rear_bumper]
         """
         x, y, theta, v, w, head_angle = state
         dx, dy = goal[0] - x, goal[1] - y
         dist = np.hypot(dx, dy)
         rel_goal = (np.arctan2(dy, dx) - theta + np.pi) % (2 * np.pi) - np.pi
+        bumpers = self.compute_bumpers(x, y, theta, obstacles, world_size)
 
         return np.array([
             v / max_v,
@@ -106,4 +161,6 @@ class SensorSuite:
             np.clip(dist / world_size, 0.0, 1.0),
             np.sin(rel_goal),
             np.cos(rel_goal),
+            bumpers[0],
+            bumpers[1],
         ], dtype=np.float32)
