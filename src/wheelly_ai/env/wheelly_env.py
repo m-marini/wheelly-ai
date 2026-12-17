@@ -64,16 +64,18 @@ class WheellyEnv(gym.Env):
         )
         self.controller = RobotActionController(self.physics)
 
-        # Telemetry has 17 elements, updated and transmitted every 500 ms (zero-order hold between packets):
-        # [0..7]   8 kinematic/goal values
-        # [8..9]   2 bumper states (front_bumper, rear_bumper)
-        # [10..11] 2 safety motion inhibit flags (block_forward, block_backward)
-        # [12..16] 5 controller action status values:
-        #          [command_type_norm, body_motion_state_norm, body_action_done, head_control_state_norm, head_action_done]
+        # Observation dictionary delivered to the inference engine at each 1000 ms tick:
+        # - grid: (2, 69, 69) egocentric SLAM occupancy map + goal Gaussian
+        # - lidar: (2, 3) latest dual-LiDAR reading
+        # - aruco: (max_aruco_markers, 3) currently visible unique-ID markers [detected, id_norm, rel_angle_norm]
+        # - aruco_memory: (max_aruco_markers, 5) persistent 1-to-1 memory indexed by unique marker ID:
+        #   [seen_ever (0/1), marker_id_norm, est_x_norm, est_y_norm, recency_norm]
+        # - telemetry: (17,) latest 500 ms telemetry packet
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
             "aruco": spaces.Box(-1.0, 1.0, shape=(self.sensors.max_aruco_markers, 3), dtype=np.float32),
+            "aruco_memory": spaces.Box(0.0, 1.0, shape=(self.sensors.max_aruco_markers, 5), dtype=np.float32),
             "telemetry": spaces.Box(-1.0, 1.0, shape=(17,), dtype=np.float32),
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
@@ -82,6 +84,20 @@ class WheellyEnv(gym.Env):
         self.last_telemetry: np.ndarray = np.zeros(17, dtype=np.float32)
         self.last_telemetry_time: float = 0.0
         self.telemetry_updated: bool = False
+
+        # Persistent 1-to-1 landmark memory (strictly one physical marker per unique ID):
+        # marker_id -> {
+        #   "id": int,
+        #   "x": float,             # refined world X position [m]
+        #   "y": float,             # refined world Y position [m]
+        #   "var": float,           # positional uncertainty variance [m^2] (decreases with observations)
+        #   "rel_angle": float,     # last observed angle relative to camera optical axis [rad]
+        #   "last_seen_time": float,# simulation timestamp [s]
+        #   "seen_count": int,      # number of 10 Hz frames the marker was observed
+        #   "visible_now": bool,    # True if seen in the latest substep
+        # }
+        self.detected_aruco_memory: dict[int, dict] = {}
+        self.cycle_aruco_detections: dict[int, float] = {}
 
         # Watchdog state: if no command is refreshed within 1000 ms, robot halts and centres head to front (0 rad)
         self.command_received_this_cycle: bool = False
@@ -127,17 +143,123 @@ class WheellyEnv(gym.Env):
         """
         return self.step(action=None, use_controller=True)
 
+    def _update_aruco_memory(
+        self,
+        x: float,
+        y: float,
+        theta: float,
+        head_angle: float,
+        sim_time: float,
+    ) -> list[tuple[int, float]]:
+        """
+        Detect ArUco markers at the current 10 Hz substep and fuse each observation into
+        its unique 1-to-1 landmark entry (assuming strictly one physical marker per ID).
+        Uses inverse-variance Kalman-like weighting based on observation distance so closer
+        sightings lock the landmark's global position with high precision.
+        """
+        detections = self.sensors.detect_aruco(
+            x, y, theta, head_angle, self.aruco_markers, self.obstacles
+        )
+        visible_ids = {m_id for m_id, _ in detections}
+
+        for entry in self.detected_aruco_memory.values():
+            entry["visible_now"] = False
+
+        if not detections:
+            return detections
+
+        cx, cy, cam_angle = self.sensors.get_camera_world_pose(x, y, theta, head_angle)
+        marker_lookup = {int(row[0]): (float(row[1]), float(row[2])) for row in self.aruco_markers}
+
+        for m_id, rel_angle in detections:
+            mx, my = marker_lookup[m_id]
+            est_dist = float(np.hypot(mx - cx, my - cy))
+            world_bearing = cam_angle + rel_angle
+            est_x = cx + est_dist * float(np.cos(world_bearing))
+            est_y = cy + est_dist * float(np.sin(world_bearing))
+
+            # Measurement variance grows quadratically with camera-to-marker range
+            obs_var = max(1e-4, 0.01 * (est_dist ** 2))
+
+            if m_id in self.detected_aruco_memory:
+                rec = self.detected_aruco_memory[m_id]
+                # 1-to-1 Bayesian / Kalman fusion for unique landmark ID
+                prior_var = float(rec["var"])
+                kalman_gain = prior_var / (prior_var + obs_var)
+                rec["x"] = float(rec["x"]) + kalman_gain * (est_x - float(rec["x"]))
+                rec["y"] = float(rec["y"]) + kalman_gain * (est_y - float(rec["y"]))
+                rec["var"] = (1.0 - kalman_gain) * prior_var
+                rec["rel_angle"] = rel_angle
+                rec["last_seen_time"] = sim_time
+                rec["seen_count"] += 1
+                rec["visible_now"] = True
+            else:
+                self.detected_aruco_memory[m_id] = {
+                    "id": m_id,
+                    "x": est_x,
+                    "y": est_y,
+                    "var": obs_var,
+                    "rel_angle": rel_angle,
+                    "last_seen_time": sim_time,
+                    "seen_count": 1,
+                    "visible_now": True,
+                }
+
+            self.cycle_aruco_detections[m_id] = rel_angle
+
+        for m_id, entry in self.detected_aruco_memory.items():
+            entry["visible_now"] = m_id in visible_ids
+
+        return detections
+
+    def get_aruco_memory_obs(self, sim_time: float) -> np.ndarray:
+        """
+        Encode the unique-ID ArUco landmark memory into a deterministic fixed-size float32 array
+        of shape (max_aruco_markers, 5) sorted by ascending unique marker ID:
+        [seen_ever (0/1), marker_id_norm, est_x_norm, est_y_norm, recency_norm]
+        where recency_norm = exp(-age / 10.0) in (0, 1] (1.0 = just seen).
+        """
+        mem_obs = np.zeros((self.sensors.max_aruco_markers, 5), dtype=np.float32)
+        sorted_entries = sorted(
+            self.detected_aruco_memory.values(),
+            key=lambda item: int(item["id"]),
+        )
+
+        for idx, entry in enumerate(sorted_entries[: self.sensors.max_aruco_markers]):
+            age = max(0.0, sim_time - float(entry["last_seen_time"]))
+            mem_obs[idx, 0] = 1.0
+            mem_obs[idx, 1] = float(np.clip(entry["id"] / max(1, self.sensors.max_aruco_id), 0.0, 1.0))
+            mem_obs[idx, 2] = float(np.clip(entry["x"] / self.world_size, 0.0, 1.0))
+            mem_obs[idx, 3] = float(np.clip(entry["y"] / self.world_size, 0.0, 1.0))
+            mem_obs[idx, 4] = float(np.exp(-age / 10.0))
+
+        return mem_obs
+
+    def get_memorised_aruco_dict(self) -> dict[int, dict]:
+        """Return the 1-to-1 dictionary of unique memorised ArUco landmarks keyed by marker ID."""
+        sim_time = round(self.physics_substep * self.dt, 6)
+        result: dict[int, dict] = {}
+        for m_id in sorted(self.detected_aruco_memory.keys()):
+            entry = self.detected_aruco_memory[m_id]
+            result[int(m_id)] = {
+                "id": int(entry["id"]),
+                "x": round(float(entry["x"]), 3),
+                "y": round(float(entry["y"]), 3),
+                "std_m": round(float(np.sqrt(entry["var"])), 4),
+                "rel_angle": round(float(entry["rel_angle"]), 4),
+                "last_seen_time": float(entry["last_seen_time"]),
+                "age_s": round(max(0.0, sim_time - float(entry["last_seen_time"])), 2),
+                "seen_count": int(entry["seen_count"]),
+                "visible_now": bool(entry["visible_now"]),
+            }
+        return result
+
     def _compute_motion_blocks(
         self,
         front_bumper: bool,
         rear_bumper: bool,
         lidar_obs: np.ndarray,
     ) -> tuple[bool, bool]:
-        """
-        Compute firmware/safety motion inhibit signals:
-        - block_forward: triggered by front bumper OR front LiDAR (ray 0) distance < 20 cm.
-        - block_backward: triggered by rear bumper.
-        """
         front_lidar_dist = float(lidar_obs[0, 0]) * self.sensors.max_lidar_range
         front_lidar_blocked = front_lidar_dist < self.front_lidar_stop_dist
 
@@ -151,12 +273,6 @@ class WheellyEnv(gym.Env):
         block_forward: bool,
         block_backward: bool,
     ) -> np.ndarray:
-        """
-        Enforce safety motion blocks on motor force commands [u_left, u_right, head_w]:
-        - If block_forward is active, clamp net forward drive (u_left + u_right <= 0)
-          whilst still allowing in-place rotation or reversing.
-        - If block_backward is active, clamp net reverse drive (u_left + u_right >= 0).
-        """
         filtered = np.asarray(action, dtype=np.float32).copy()
         u_left, u_right = float(filtered[0]), float(filtered[1])
         net_drive = 0.5 * (u_left + u_right)
@@ -172,17 +288,33 @@ class WheellyEnv(gym.Env):
         return filtered
 
     def _spawn_aruco_markers(self, options: dict | None = None) -> np.ndarray:
+        """
+        Generate or validate ArUco markers in the arena: array of shape (N, 3) with [marker_id, mx, my].
+        Enforces strictly unique marker IDs across the entire map (at most one marker per ID).
+        """
         if options is not None and "aruco_markers" in options:
-            return np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
+            raw_markers = np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
+            ids = [int(row[0]) for row in raw_markers]
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"Duplicate ArUco marker IDs are not allowed in the map: {ids}")
+            return raw_markers
 
         if self.num_aruco_markers <= 0:
             return np.zeros((0, 3), dtype=np.float32)
+
+        if self.num_aruco_markers > self.sensors.max_aruco_id:
+            raise ValueError(
+                f"num_aruco_markers ({self.num_aruco_markers}) cannot exceed max_aruco_id "
+                f"({self.sensors.max_aruco_id}) when each marker ID is unique."
+            )
 
         marker_list: list[list[float]] = []
         used_ids: set[int] = set()
 
         if self.goal_marker_id is not None:
             g_id = int(self.goal_marker_id)
+            if not (1 <= g_id <= self.sensors.max_aruco_id):
+                raise ValueError(f"goal_marker_id ({g_id}) must be in [1, {self.sensors.max_aruco_id}].")
             marker_list.append([float(g_id), float(self.goal[0]), float(self.goal[1])])
             used_ids.add(g_id)
 
@@ -235,6 +367,8 @@ class WheellyEnv(gym.Env):
         self.physics_substep = 0
         self.mapper.reset()
         self.controller.reset()
+        self.detected_aruco_memory.clear()
+        self.cycle_aruco_detections.clear()
         self.command_received_this_cycle = False
         self.watchdog_triggered = False
 
@@ -270,6 +404,7 @@ class WheellyEnv(gym.Env):
             front_bumper=front_bumper,
             rear_bumper=rear_bumper,
         )
+        self._update_aruco_memory(x, y, theta, head_angle, sim_time=0.0)
 
         # Transmit initial telemetry packet at t = 0.0 s
         self.last_telemetry = self._sample_fresh_telemetry()
@@ -280,6 +415,7 @@ class WheellyEnv(gym.Env):
 
     def _get_obs(self, lidar_obs: np.ndarray | None = None):
         x, y, theta, _, _, head_angle = self.state
+        sim_time = round(self.physics_substep * self.dt, 6)
         if lidar_obs is None:
             lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
 
@@ -287,12 +423,14 @@ class WheellyEnv(gym.Env):
             "grid": self._compute_discovered_grid(x, y, theta),
             "lidar": lidar_obs,
             "aruco": self.sensors.compute_aruco_obs(x, y, theta, head_angle, self.aruco_markers, self.obstacles),
+            "aruco_memory": self.get_aruco_memory_obs(sim_time),
             "telemetry": self.last_telemetry.copy(),
         }
 
     def _step_physics_once(self, raw_action: np.ndarray) -> tuple[bool, bool, bool, np.ndarray]:
-        """Execute a single 100 ms low-level physics, safety block, telemetry (500 ms), and SLAM substep."""
+        """Execute a single 100 ms low-level physics, safety block, telemetry (500 ms), ArUco memory, and SLAM substep."""
         self.physics_substep += 1
+        sim_time = round(self.physics_substep * self.dt, 6)
 
         safe_action = self._apply_motion_blocks(raw_action, self.block_forward, self.block_backward)
 
@@ -337,9 +475,9 @@ class WheellyEnv(gym.Env):
             front_bumper=front_bumper,
             rear_bumper=rear_bumper,
         )
+        self._update_aruco_memory(x, y, theta, head_angle, sim_time=sim_time)
 
         # Transmit a new telemetry packet every 500 ms (every 5 physics substeps)
-        sim_time = round(self.physics_substep * self.dt, 6)
         if (self.physics_substep % self.telemetry_interval_substeps) == 0:
             self.last_telemetry = self._sample_fresh_telemetry()
             self.last_telemetry_time = sim_time
@@ -360,15 +498,13 @@ class WheellyEnv(gym.Env):
           the robot automatically triggers `HALT` and centres the turret to 0.0 rad (front).
         """
         self.current_step += 1
+        self.cycle_aruco_detections.clear()
 
         has_new_raw_action = (not use_controller) and (action is not None)
         has_new_command = self.command_received_this_cycle
-
-        # Consume the command flag for this 1000 ms window
         self.command_received_this_cycle = False
 
         if not has_new_raw_action and not has_new_command:
-            # Watchdog timeout (1000 ms elapsed without a new command): stop chassis & centre turret forward
             self.controller.set_halt(centre_head=True)
             self.watchdog_triggered = True
             active_use_controller = True
@@ -376,7 +512,6 @@ class WheellyEnv(gym.Env):
             self.watchdog_triggered = False
             active_use_controller = bool(use_controller or action is None)
 
-        # Infer motion/head state if external policy passes raw motor actions directly
         if not active_use_controller and action is not None:
             u_left, u_right, head_w = float(action[0]), float(action[1]), float(action[2])
             net_drive = 0.5 * (u_left + u_right)
@@ -435,8 +570,6 @@ class WheellyEnv(gym.Env):
         truncated = bool(self.current_step >= self.max_steps)
         sim_time = round(self.physics_substep * self.dt, 6)
 
-        aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
-
         info = {
             "sim_time": sim_time,
             "inference_step": self.current_step,
@@ -454,7 +587,8 @@ class WheellyEnv(gym.Env):
             "body_action_done": self.controller.body_action_done,
             "head_control_state": self.controller.head_control_state,
             "head_action_done": self.controller.head_action_done,
-            "aruco_detections": aruco_detections,
+            "aruco_detections_cycle": list(self.cycle_aruco_detections.items()),
+            "aruco_memory": self.get_memorised_aruco_dict(),
             "occupancy_map": self.mapper.get_probability_map(),
         }
         return self._get_obs(lidar_obs=lidar_obs), reward, terminated, truncated, info
@@ -468,7 +602,7 @@ class WheellyEnv(gym.Env):
             pygame.init()
             pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Watchdog)")
+            pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Inference + Unique ArUco)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
@@ -526,18 +660,28 @@ class WheellyEnv(gym.Env):
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_left, 1)
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_right, 1)
 
-        # Render ArUco markers and IDs
+        # Render unique ArUco markers: purple = visible now, blue = memorised, grey = undiscovered
         detected_ids = {
             m_id for m_id, _ in self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         }
+        memorised_ids = set(self.detected_aruco_memory.keys())
         for m_id, mx, my in self.aruco_markers:
+            m_id_int = int(m_id)
             m_pos = (int(mx * scale), int(my * scale))
-            is_seen = int(m_id) in detected_ids
-            m_col = (142, 68, 173) if is_seen else (127, 140, 141)
+            is_seen = m_id_int in detected_ids
+            is_mem = m_id_int in memorised_ids
+            if is_seen:
+                m_col = (142, 68, 173)
+            elif is_mem:
+                m_col = (41, 128, 185)
+            else:
+                m_col = (127, 140, 141)
+
             pygame.draw.rect(self.window, m_col, pygame.Rect(m_pos[0] - 6, m_pos[1] - 6, 12, 12))
             if is_seen:
                 pygame.draw.line(self.window, (155, 89, 182), cam_px, m_pos, 2)
-            label = self.font.render(f"#{int(m_id)}", True, m_col)
+            tag = f"#{m_id_int}" + ("*" if is_mem and not is_seen else "")
+            label = self.font.render(tag, True, m_col)
             self.window.blit(label, (m_pos[0] + 8, m_pos[1] - 6))
 
         # Draw 25-degree FOV cones for both LiDARs starting 1.5 cm from head centre
@@ -594,14 +738,13 @@ class WheellyEnv(gym.Env):
             (int((hx + 0.16 * np.cos(theta + head_angle)) * scale), int((hy + 0.16 * np.sin(theta + head_angle)) * scale)), 3,
         )
 
-        # HUD overlay showing multi-rate clocks and watchdog status
+        # HUD overlay showing multi-rate clocks, watchdog status, and memorised ArUco count
         sim_time = self.physics_substep * self.dt
         wdg_tag = " | WDG:TIMEOUT" if self.watchdog_triggered else ""
         hud_text = (
             f"T:{sim_time:5.1f}s (INF#{self.current_step}) | "
             f"CMD:{self.controller.command_type.name} | "
-            f"BODY:{self.controller.body_motion_state}({int(self.controller.body_action_done)}) | "
-            f"HEAD:{self.controller.head_control_state}({int(self.controller.head_action_done)}){wdg_tag}"
+            f"ARUCO_MEM:{len(self.detected_aruco_memory)}/{len(self.aruco_markers)}{wdg_tag}"
         )
         hud_surf = self.font.render(hud_text, True, (192, 57, 43) if self.watchdog_triggered else (30, 35, 45))
         self.window.blit(hud_surf, (8, 8))
