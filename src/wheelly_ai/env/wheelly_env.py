@@ -3,6 +3,7 @@ from gymnasium import spaces
 import numpy as np
 from .physics import RobotPhysics
 from .sensors import SensorSuite
+from .mapper import OccupancyMapper
 
 
 class WheellyEnv(gym.Env):
@@ -33,33 +34,40 @@ class WheellyEnv(gym.Env):
             bumper_margin=self.physics.bumper_margin,
             bumper_deadzone=self.physics.bumper_deadzone,
         )
+        self.mapper = OccupancyMapper(
+            world_size=self.world_size,
+            resolution=self.sensors.grid_resolution,
+            max_lidar_range=self.sensors.max_lidar_range,
+            head_offset=tuple(self.physics.head_offset),
+            lidar_radius=self.sensors.lidar_radius,
+            ray_offsets=tuple(self.sensors.ray_offsets),
+        )
 
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
             "aruco": spaces.Box(-1.0, 1.0, shape=(self.sensors.max_aruco_markers, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),  # 8 + 2 bumpers (front, rear)
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
         self.window = None
         self.clock = None
-        self.font = None
 
-    def _spawn_aruco_markers(self) -> np.ndarray:
+    def _spawn_aruco_markers(self, options: dict | None = None) -> np.ndarray:
         """
-        Spawn ArUco markers in collision-free positions across the arena.
-        If goal_marker_id is specified, that marker is placed directly at the goal position,
-        while the remaining markers act as spatial landmarks across the environment.
-        Returns an array of shape (N, 3) with columns [marker_id, mx, my].
+        Generate or load ArUco markers in the arena: array of shape (N, 3) with [marker_id, mx, my].
+        If goal_marker_id is specified, one marker is placed directly at the goal coordinates.
         """
+        if options is not None and "aruco_markers" in options:
+            return np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
+
         if self.num_aruco_markers <= 0:
             return np.zeros((0, 3), dtype=np.float32)
 
         marker_list: list[list[float]] = []
         used_ids: set[int] = set()
 
-        # Place dedicated goal marker if configured
         if self.goal_marker_id is not None:
             g_id = int(self.goal_marker_id)
             marker_list.append([float(g_id), float(self.goal[0]), float(self.goal[1])])
@@ -70,26 +78,42 @@ class WheellyEnv(gym.Env):
             available_ids = [i for i in range(1, self.sensors.max_aruco_id + 1) if i not in used_ids]
             chosen_ids = self.np_random.choice(available_ids, size=remaining, replace=False)
 
-            min_clearance = self.physics.robot_radius + 0.15
             for m_id in chosen_ids:
-                for _ in range(500):
-                    mx, my = self.np_random.uniform(0.6, self.world_size - 0.6, size=2)
-                    # Ensure marker is not inside obstacles or walls
+                while True:
+                    mx, my = self.np_random.uniform(0.8, self.world_size - 0.8, size=2)
                     if self.physics.check_collision(float(mx), float(my), self.obstacles, self.world_size):
                         continue
-                    # Keep markers well separated from each other and from the spawn point
-                    if np.hypot(mx - self.state[0], my - self.state[1]) < 0.8:
+                    if np.hypot(mx - self.state[0], my - self.state[1]) < 1.0:
                         continue
-                    if any(np.hypot(mx - m[1], my - m[2]) < min_clearance for m in marker_list):
+                    if any(np.hypot(mx - prev[1], my - prev[2]) < 1.2 for prev in marker_list):
                         continue
                     marker_list.append([float(m_id), float(mx), float(my)])
                     break
 
         return np.array(marker_list, dtype=np.float32).reshape(-1, 3)
 
+    def _compute_discovered_grid(self, x: float, y: float, theta: float) -> np.ndarray:
+        """
+        Combine the LiDAR-built egocentric occupancy patch (channel 0: 0=free, 0.5=unknown, 1=occupied)
+        with the goal Gaussian channel (channel 1).
+        """
+        occ_patch = self.mapper.get_egocentric_patch(x, y, theta, patch_size=self.sensors.grid_size)
+
+        c, s = np.cos(theta), np.sin(theta)
+        rot = np.array([[c, -s], [s, c]], dtype=np.float32)
+        world_pts = self.sensors.local_grid_pts @ rot.T + np.array([x, y], dtype=np.float32)
+
+        dist_to_goal = np.linalg.norm(world_pts - self.goal[None, :], axis=1)
+        goal_channel = np.exp(-0.5 * (dist_to_goal / 0.5) ** 2).reshape(
+            self.sensors.grid_size, self.sensors.grid_size
+        )
+
+        return np.stack([occ_patch, goal_channel.astype(np.float32)], axis=0)
+
     def reset(self, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         self.current_step = 0
+        self.mapper.reset()
 
         obs_list = []
         while len(obs_list) < self.num_obstacles:
@@ -106,20 +130,24 @@ class WheellyEnv(gym.Env):
                 if np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]) > 2.5:
                     break
 
-        # Allow custom marker layout via options["aruco_markers"] or generate automatically
-        if options is not None and "aruco_markers" in options:
-            self.aruco_markers = np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
-        else:
-            self.aruco_markers = self._spawn_aruco_markers()
-
+        self.aruco_markers = self._spawn_aruco_markers(options)
         self.prev_dist = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
-        return self._get_obs(), {"aruco_markers": self.aruco_markers.copy()}
 
-    def _get_obs(self):
+        # Initial LiDAR scan at spawn pose
         x, y, theta, _, _, head_angle = self.state
+        init_lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
+        self.mapper.update_from_lidar(x, y, theta, head_angle, init_lidar)
+
+        return self._get_obs(lidar_obs=init_lidar), {}
+
+    def _get_obs(self, lidar_obs: np.ndarray | None = None):
+        x, y, theta, _, _, head_angle = self.state
+        if lidar_obs is None:
+            lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
+
         return {
-            "grid": self.sensors.compute_local_grid(x, y, theta, self.obstacles, self.goal, self.world_size),
-            "lidar": self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size),
+            "grid": self._compute_discovered_grid(x, y, theta),
+            "lidar": lidar_obs,
             "aruco": self.sensors.compute_aruco_obs(x, y, theta, head_angle, self.aruco_markers, self.obstacles),
             "telemetry": self.sensors.compute_telemetry(
                 self.state, self.goal, self.obstacles,
@@ -136,7 +164,6 @@ class WheellyEnv(gym.Env):
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
         collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
 
-        # On impact, block translation and dissipate linear momentum whilst keeping rotation and bumper contact
         if collision:
             self.state = np.array(
                 [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4] * 0.5, next_state[5]],
@@ -152,6 +179,10 @@ class WheellyEnv(gym.Env):
         else:
             self.state = next_state
 
+        # Update occupancy map with current LiDAR reading
+        lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
+        self.mapper.update_from_lidar(x, y, theta, head_angle, lidar_obs)
+
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         bumper_hit = front_bumper or rear_bumper
@@ -161,7 +192,7 @@ class WheellyEnv(gym.Env):
         self.prev_dist = dist
 
         if collision or bumper_hit:
-            reward -= 2.0  # Penalty for collision/rubbing without terminating the episode
+            reward -= 2.0
         if goal_reached:
             reward += 25.0
 
@@ -175,9 +206,10 @@ class WheellyEnv(gym.Env):
             "is_success": goal_reached,
             "front_bumper": front_bumper,
             "rear_bumper": rear_bumper,
-            "aruco_detections": aruco_detections,  # list of (marker_id, angle_rad)
+            "aruco_detections": aruco_detections,
+            "occupancy_map": self.mapper.get_probability_map(),
         }
-        return self._get_obs(), reward, terminated, truncated, info
+        return self._get_obs(lidar_obs=lidar_obs), reward, terminated, truncated, info
 
     def render(self):
         import pygame
@@ -186,31 +218,47 @@ class WheellyEnv(gym.Env):
 
         if self.window is None:
             pygame.init()
+            pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator")
+            pygame.display.set_caption("Wheelly Simulator (2-Ray Turret + SLAM Map + ArUco + 6-Bumper)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
-        self.window.fill((240, 240, 245))
+        # Render discovered occupancy grid as background shading
+        prob_map = self.mapper.get_probability_map()
+        cell_px = int(np.ceil(self.mapper.resolution * scale))
+        for ix in range(self.mapper.grid_dim):
+            for iy in range(self.mapper.grid_dim):
+                p = float(prob_map[ix, iy])
+                if abs(p - 0.5) < 0.05:
+                    col = (225, 227, 232)  # Unknown area
+                elif p >= 0.5:
+                    shade = int(225 - (p - 0.5) * 2.0 * 140)
+                    col = (shade, shade, shade + 10)  # Discovered obstacle
+                else:
+                    shade = int(225 + (0.5 - p) * 2.0 * 30)
+                    col = (shade, shade, min(255, shade + 5))  # Explored free space
+                pygame.draw.rect(
+                    self.window,
+                    col,
+                    pygame.Rect(int(ix * self.mapper.resolution * scale), int(iy * self.mapper.resolution * scale), cell_px, cell_px),
+                )
 
+        # Ground-truth obstacle outlines
         for xmin, ymin, xmax, ymax in self.obstacles:
             rect = pygame.Rect(
                 int(xmin * scale), int(ymin * scale),
                 int((xmax - xmin) * scale), int((ymax - ymin) * scale),
             )
-            pygame.draw.rect(self.window, (60, 65, 75), rect)
+            pygame.draw.rect(self.window, (60, 65, 75), rect, 2)
 
-        pygame.draw.circle(
-            self.window, (40, 180, 99),
-            (int(self.goal[0] * scale), int(self.goal[1] * scale)),
-            int(0.25 * scale),
-        )
+        pygame.draw.circle(self.window, (40, 180, 99), (int(self.goal[0] * scale), int(self.goal[1] * scale)), int(0.25 * scale))
 
         x, y, theta, _, _, head_angle = self.state
         hx, hy = self.physics.get_head_world_pos(x, y, theta)
         hrx, hry = int(hx * scale), int(hy * scale)
 
-        # Render camera FOV cone (60 deg, 2.0 m) from camera position 1.5 cm ahead of head centre
+        # Render camera FOV cone (60 deg, 2.0 m)
         cx, cy, cam_angle = self.sensors.get_camera_world_pose(x, y, theta, head_angle)
         cam_px = (int(cx * scale), int(cy * scale))
         fov_left = cam_angle + self.sensors.camera_half_fov
@@ -226,7 +274,7 @@ class WheellyEnv(gym.Env):
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_left, 1)
         pygame.draw.line(self.window, (155, 89, 182), cam_px, p_right, 1)
 
-        # Render ArUco markers with ID labels (highlighted in purple when detected)
+        # Render ArUco markers and IDs
         detected_ids = {
             m_id for m_id, _ in self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         }
@@ -235,14 +283,12 @@ class WheellyEnv(gym.Env):
             is_seen = int(m_id) in detected_ids
             m_col = (142, 68, 173) if is_seen else (127, 140, 141)
             pygame.draw.rect(self.window, m_col, pygame.Rect(m_pos[0] - 6, m_pos[1] - 6, 12, 12))
-            pygame.draw.rect(self.window, (255, 255, 255), pygame.Rect(m_pos[0] - 6, m_pos[1] - 6, 12, 12), 1)
-            if self.font is not None:
-                label = self.font.render(f"#{int(m_id)}", True, m_col)
-                self.window.blit(label, (m_pos[0] + 8, m_pos[1] - 6))
             if is_seen:
                 pygame.draw.line(self.window, (155, 89, 182), cam_px, m_pos, 2)
+            label = self.font.render(f"#{int(m_id)}", True, m_col)
+            self.window.blit(label, (m_pos[0] + 8, m_pos[1] - 6))
 
-        # Draw LiDAR rays starting from their respective emitters 1.5 cm from the head centre
+        # Draw LiDAR rays from emitters 1.5 cm from head centre
         ox, oy, _, ray_world_angles = self.sensors.get_lidar_origins(x, y, theta, head_angle)
         lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         for idx, (dist_norm, _, _) in enumerate(lidar):
@@ -260,7 +306,7 @@ class WheellyEnv(gym.Env):
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
 
-        # Render bumper activation state (front and rear arcs highlighted in red when triggered)
+        # Render bumper activation arcs
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
         if front_bumper:
@@ -268,13 +314,13 @@ class WheellyEnv(gym.Env):
         if rear_bumper:
             pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta + np.pi / 2, -theta + 3 * np.pi / 2, 4)
 
-        # Body heading indicator (white line from chassis centre)
+        # Body heading indicator
         pygame.draw.line(
             self.window, (255, 255, 255), (rx, ry),
             (int((x + 0.25 * np.cos(theta)) * scale), int((y + 0.25 * np.sin(theta)) * scale)), 3,
         )
 
-        # Offset turret/head (yellow dot and pointer from (hx, hy))
+        # Offset turret/head
         pygame.draw.circle(self.window, (241, 196, 15), (hrx, hry), 4)
         pygame.draw.line(
             self.window, (241, 196, 15), (hrx, hry),
