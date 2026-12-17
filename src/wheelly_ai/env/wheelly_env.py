@@ -135,18 +135,20 @@ class WheellyEnv(gym.Env):
         hx, hy = self.physics.get_head_world_pos(x, y, theta)
         hrx, hry = int(hx * scale), int(hy * scale)
 
-        # Raggi lidar disegnati a partire dalla testa decentrata (hx, hy)
+        # Raggi lidar disegnati dai rispettivi emettitori a 1.5 cm dal centro testa
+        ox, oy, _, ray_world_angles = self.sensors.get_lidar_origins(x, y, theta, head_angle)
         lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         for idx, (dist_norm, _, _) in enumerate(lidar):
             d = float(dist_norm) * self.sensors.max_lidar_range
-            ray_world_angle = float(theta + head_angle + self.sensors.ray_offsets[idx])
-            ex = hx + d * float(np.cos(ray_world_angle))
-            ey = hy + d * float(np.sin(ray_world_angle))
+            sx, sy = float(ox[idx]), float(oy[idx])
+            ex = sx + d * float(np.cos(ray_world_angles[idx]))
+            ey = sy + d * float(np.sin(ray_world_angles[idx]))
             pygame.draw.line(
                 self.window, (220, 60, 60),
-                (hrx, hry),
+                (int(sx * scale), int(sy * scale)),
                 (int(ex * scale), int(ey * scale)), 2,
             )
+
 
         rx, ry = int(x * scale), int(y * scale)
         rr = int(self.physics.robot_radius * scale)

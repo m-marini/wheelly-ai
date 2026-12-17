@@ -8,7 +8,8 @@ class SensorSuite:
         grid_size: int = 69,
         grid_resolution: float = 0.20,
         robot_radius: float = 0.18,
-        head_offset: tuple[float, float] = (0.03, 0.0),
+        head_offset: tuple[float, float] = (0.08, 0.0),
+        lidar_radius: float = 0.015,  # 1.5 cm dal centro della testa lungo la direzione di ciascun raggio
         bumper_margin: float = 0.005,
         bumper_deadzone: float = float(np.deg2rad(3)),
     ):
@@ -20,6 +21,7 @@ class SensorSuite:
 
         self.robot_radius = robot_radius
         self.head_offset = np.array(head_offset, dtype=np.float32)
+        self.lidar_radius = lidar_radius
         self.bumper_margin = bumper_margin
         self.front_bumper_centers = np.deg2rad([0.0, 60.0, -60.0]).astype(np.float32)
         self.rear_bumper_centers = np.deg2rad([180.0, 120.0, -120.0]).astype(np.float32)
@@ -35,6 +37,21 @@ class SensorSuite:
         hx = x + self.head_offset[0] * c - self.head_offset[1] * s
         hy = y + self.head_offset[0] * s + self.head_offset[1] * c
         return float(hx), float(hy)
+
+    def get_lidar_origins(
+        self, x: float, y: float, theta: float, head_angle: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Restituisce (ox, oy, rel_angles, world_angles) per ciascuno dei 2 LiDAR
+        montati a distanza lidar_radius (1.5 cm) dal centro della testa.
+        """
+        hx, hy = self.get_head_world_pos(x, y, theta)
+        rel_angles = head_angle + self.ray_offsets
+        world_angles = theta + rel_angles
+
+        ox = hx + self.lidar_radius * np.cos(world_angles)
+        oy = hy + self.lidar_radius * np.sin(world_angles)
+        return ox, oy, rel_angles, world_angles
 
     def compute_bumpers(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
@@ -79,12 +96,9 @@ class SensorSuite:
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
         """
-        Calcola i raggi partendo dalla posizione decentrata della testa (hx, hy).
+        Calcola i raggi a partire dai singoli emettitori (ox, oy) a 1.5 cm dal centro testa.
         """
-        hx, hy = self.get_head_world_pos(x, y, theta)
-
-        rel_angles = head_angle + self.ray_offsets
-        world_angles = theta + rel_angles
+        ox, oy, rel_angles, world_angles = self.get_lidar_origins(x, y, theta, head_angle)
 
         dx = np.cos(world_angles)
         dy = np.sin(world_angles)
@@ -100,11 +114,11 @@ class SensorSuite:
         inv_dx = np.where(np.abs(dx) > 1e-8, 1.0 / dx, 1e8)[:, None]
         inv_dy = np.where(np.abs(dy) > 1e-8, 1.0 / dy, 1e8)[:, None]
 
-        # Raycasting dall'origine della testa (hx, hy) invece che dal centro (x, y)
-        t1 = (all_boxes[None, :, 0] - hx) * inv_dx
-        t2 = (all_boxes[None, :, 2] - hx) * inv_dx
-        t3 = (all_boxes[None, :, 1] - hy) * inv_dy
-        t4 = (all_boxes[None, :, 3] - hy) * inv_dy
+        # Ogni raggio parte dal proprio sensore (ox[i], oy[i])
+        t1 = (all_boxes[None, :, 0] - ox[:, None]) * inv_dx
+        t2 = (all_boxes[None, :, 2] - ox[:, None]) * inv_dx
+        t3 = (all_boxes[None, :, 1] - oy[:, None]) * inv_dy
+        t4 = (all_boxes[None, :, 3] - oy[:, None]) * inv_dy
 
         tmin = np.maximum(np.minimum(t1, t2), np.minimum(t3, t4))
         tmax = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
