@@ -3,11 +3,12 @@ import numpy as np
 class SensorSuite:
     def __init__(
         self,
-        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),  # 2 raggi diametralmente opposti
+        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),
         max_lidar_range: float = 2.0,
         grid_size: int = 69,
-        grid_resolution: float = 0.20,  # 20 cm per cella (finestra 13.8m x 13.8m)
+        grid_resolution: float = 0.20,
         robot_radius: float = 0.18,
+        head_offset: tuple[float, float] = (0.03, 0.0),
         bumper_margin: float = 0.005,
         bumper_deadzone: float = float(np.deg2rad(3)),
     ):
@@ -17,8 +18,8 @@ class SensorSuite:
         self.grid_size = grid_size
         self.grid_resolution = grid_resolution
 
-        # Configurazione 6 bumper -> 2 segnali (fronte, retro)
         self.robot_radius = robot_radius
+        self.head_offset = np.array(head_offset, dtype=np.float32)
         self.bumper_margin = bumper_margin
         self.front_bumper_centers = np.deg2rad([0.0, 60.0, -60.0]).astype(np.float32)
         self.rear_bumper_centers = np.deg2rad([180.0, 120.0, -120.0]).astype(np.float32)
@@ -29,13 +30,15 @@ class SensorSuite:
         gx, gy = np.meshgrid(coords, coords, indexing="ij")
         self.local_grid_pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
 
+    def get_head_world_pos(self, x: float, y: float, theta: float) -> tuple[float, float]:
+        c, s = np.cos(theta), np.sin(theta)
+        hx = x + self.head_offset[0] * c - self.head_offset[1] * s
+        hy = y + self.head_offset[0] * s + self.head_offset[1] * c
+        return float(hx), float(hy)
+
     def compute_bumpers(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
-        """
-        Simula 6 bumper meccanici (3 frontali, 3 posteriori) attorno al perimetro.
-        Restituisce vettore di 2 float32: [front_bumper, rear_bumper] con valori 0.0 o 1.0.
-        """
         r_eff = self.robot_radius + self.bumper_margin
         contact_angles = []
 
@@ -76,8 +79,10 @@ class SensorSuite:
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
         """
-        Restituisce: per ciascuno dei 2 raggi -> [dist_norm, sin(rel_angle), cos(rel_angle)]
+        Calcola i raggi partendo dalla posizione decentrata della testa (hx, hy).
         """
+        hx, hy = self.get_head_world_pos(x, y, theta)
+
         rel_angles = head_angle + self.ray_offsets
         world_angles = theta + rel_angles
 
@@ -95,10 +100,11 @@ class SensorSuite:
         inv_dx = np.where(np.abs(dx) > 1e-8, 1.0 / dx, 1e8)[:, None]
         inv_dy = np.where(np.abs(dy) > 1e-8, 1.0 / dy, 1e8)[:, None]
 
-        t1 = (all_boxes[None, :, 0] - x) * inv_dx
-        t2 = (all_boxes[None, :, 2] - x) * inv_dx
-        t3 = (all_boxes[None, :, 1] - y) * inv_dy
-        t4 = (all_boxes[None, :, 3] - y) * inv_dy
+        # Raycasting dall'origine della testa (hx, hy) invece che dal centro (x, y)
+        t1 = (all_boxes[None, :, 0] - hx) * inv_dx
+        t2 = (all_boxes[None, :, 2] - hx) * inv_dx
+        t3 = (all_boxes[None, :, 1] - hy) * inv_dy
+        t4 = (all_boxes[None, :, 3] - hy) * inv_dy
 
         tmin = np.maximum(np.minimum(t1, t2), np.minimum(t3, t4))
         tmax = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
@@ -142,10 +148,6 @@ class SensorSuite:
         max_head_angle: float,
         world_size: float,
     ) -> np.ndarray:
-        """
-        Restituisce vettore di 10 float32:
-        [v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal), front_bumper, rear_bumper]
-        """
         x, y, theta, v, w, head_angle = state
         dx, dy = goal[0] - x, goal[1] - y
         dist = np.hypot(dx, dy)

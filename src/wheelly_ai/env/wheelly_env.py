@@ -17,6 +17,7 @@ class WheellyEnv(gym.Env):
         self.physics = RobotPhysics()
         self.sensors = SensorSuite(
             robot_radius=self.physics.robot_radius,
+            head_offset=tuple(self.physics.head_offset),
             bumper_margin=self.physics.bumper_margin,
             bumper_deadzone=self.physics.bumper_deadzone,
         )
@@ -24,7 +25,7 @@ class WheellyEnv(gym.Env):
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),  # 8 + 2 bumper (front, rear)
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
@@ -73,7 +74,6 @@ class WheellyEnv(gym.Env):
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
         collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
 
-        # Se c'è compenetrazione, blocca la traslazione ma mantiene rotazione e attivazione bumper a filo
         if collision:
             self.state = np.array(
                 [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4], next_state[5]],
@@ -92,7 +92,7 @@ class WheellyEnv(gym.Env):
         self.prev_dist = dist
 
         if collision or bumper_hit:
-            reward -= 2.0  # Penalità per urto/sfregamento senza terminare l'episodio
+            reward -= 2.0
         if goal_reached:
             reward += 25.0
 
@@ -117,7 +117,7 @@ class WheellyEnv(gym.Env):
         if self.window is None:
             pygame.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (2-Ray Turret Lidar + 6-Bumper)")
+            pygame.display.set_caption("Wheelly Simulator (2-Ray Offset Turret + 6-Bumper)")
             self.clock = pygame.time.Clock()
 
         self.window.fill((240, 240, 245))
@@ -132,15 +132,19 @@ class WheellyEnv(gym.Env):
         pygame.draw.circle(self.window, (40, 180, 99), (int(self.goal[0] * scale), int(self.goal[1] * scale)), int(0.25 * scale))
 
         x, y, theta, _, _, head_angle = self.state
+        hx, hy = self.physics.get_head_world_pos(x, y, theta)
+        hrx, hry = int(hx * scale), int(hy * scale)
+
+        # Raggi lidar disegnati a partire dalla testa decentrata (hx, hy)
         lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         for idx, (dist_norm, _, _) in enumerate(lidar):
             d = float(dist_norm) * self.sensors.max_lidar_range
             ray_world_angle = float(theta + head_angle + self.sensors.ray_offsets[idx])
-            ex = float(x) + d * float(np.cos(ray_world_angle))
-            ey = float(y) + d * float(np.sin(ray_world_angle))
+            ex = hx + d * float(np.cos(ray_world_angle))
+            ey = hy + d * float(np.sin(ray_world_angle))
             pygame.draw.line(
                 self.window, (220, 60, 60),
-                (int(x * scale), int(y * scale)),
+                (hrx, hry),
                 (int(ex * scale), int(ey * scale)), 2,
             )
 
@@ -148,7 +152,6 @@ class WheellyEnv(gym.Env):
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
 
-        # Visualizzazione stato bumper (archi frontale e posteriore in rosso se attivi)
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
         if front_bumper:
@@ -156,13 +159,17 @@ class WheellyEnv(gym.Env):
         if rear_bumper:
             pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta + np.pi / 2, -theta + 3 * np.pi / 2, 4)
 
+        # Orientamento corpo (linea bianca dal centro)
         pygame.draw.line(
             self.window, (255, 255, 255), (rx, ry),
             (int((x + 0.25 * np.cos(theta)) * scale), int((y + 0.25 * np.sin(theta)) * scale)), 3,
         )
+
+        # Torretta/testa decentrata (pallino + puntatore giallo da (hx, hy))
+        pygame.draw.circle(self.window, (241, 196, 15), (hrx, hry), 4)
         pygame.draw.line(
-            self.window, (241, 196, 15), (rx, ry),
-            (int((x + 0.20 * np.cos(theta + head_angle)) * scale), int((y + 0.20 * np.sin(theta + head_angle)) * scale)), 3,
+            self.window, (241, 196, 15), (hrx, hry),
+            (int((hx + 0.16 * np.cos(theta + head_angle)) * scale), int((hy + 0.16 * np.sin(theta + head_angle)) * scale)), 3,
         )
 
         pygame.display.flip()
