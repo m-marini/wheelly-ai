@@ -9,8 +9,8 @@ class OccupancyMapper:
 
     def __init__(
         self,
-        world_size: float = 14.0,
-        resolution: float = 0.20,          # 20 cm per cell (70x70 cells for 14m arena)
+        world_size: float = 13.8,
+        resolution: float = 0.20,          # 20 cm per cell (69x69 cells for 14m arena)
         max_lidar_range: float = 2.0,
         lidar_fov: float = float(np.deg2rad(25.0)),  # 25 deg beam cone FOV per LiDAR
         num_cone_rays: int = 5,            # sub-rays used to carve free space across the 25 deg cone

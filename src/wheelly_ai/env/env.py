@@ -638,12 +638,13 @@ class WheellyEnv(gym.Env):
     def render(self):
         import pygame
         px_size = 600
+        panel_w = 240
         scale = px_size / self.world_size
 
         if self.window is None:
             pygame.init()
             pygame.font.init()
-            self.window = pygame.display.set_mode((px_size, px_size))
+            self.window = pygame.display.set_mode((px_size + panel_w, px_size))
             pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Inference + NegObs)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
@@ -798,9 +799,71 @@ class WheellyEnv(gym.Env):
         hud_surf = self.font.render(hud_text, True, (192, 57, 43) if self.watchdog_triggered else (30, 35, 45))
         self.window.blit(hud_surf, (8, 8))
 
+        # Right side panel: Egocentric occupancy patch view
+        pygame.draw.rect(self.window, (35, 39, 46), pygame.Rect(px_size, 0, panel_w, px_size))
+
+        ego_patch = self.mapper.get_egocentric_patch(x, y, theta)
+        ego_size = 200
+        ego_x = px_size + (panel_w - ego_size) // 2
+        ego_y = 40
+
+        rgb = np.empty((ego_patch.shape[0], ego_patch.shape[1], 3), dtype=np.uint8)
+        unknown = np.abs(ego_patch - 0.5) < 0.05
+        occ = (~unknown) & (ego_patch >= 0.5)
+        free = (~unknown) & (ego_patch < 0.5)
+
+        rgb[unknown] = (225, 227, 232)
+        shade_occ = np.clip(225 - (ego_patch[occ] - 0.5) * 2.0 * 140, 0, 255).astype(np.uint8)
+        rgb[occ] = np.stack([shade_occ, shade_occ, np.minimum(255, shade_occ + 10)], axis=-1)
+        shade_free = np.clip(225 + (0.5 - ego_patch[free]) * 2.0 * 30, 0, 255).astype(np.uint8)
+        rgb[free] = np.stack([shade_free, shade_free, np.minimum(255, shade_free + 5)], axis=-1)
+
+        ego_surf = pygame.surfarray.make_surface(rgb)
+        ego_surf = pygame.transform.rotate(ego_surf, 90)
+        ego_surf = pygame.transform.scale(ego_surf, (ego_size, ego_size))
+
+        cx_ego, cy_ego = ego_size // 2, ego_size // 2
+        ego_scale = ego_size / (ego_patch.shape[0] * self.mapper.resolution)
+        rr_ego = max(3, int(self.physics.robot_radius * ego_scale))
+        pygame.draw.circle(ego_surf, (41, 128, 185), (cx_ego, cy_ego), rr_ego)
+        pygame.draw.line(ego_surf, (255, 255, 255), (cx_ego, cy_ego), (cx_ego, cy_ego - rr_ego - 4), 2)
+        pygame.draw.rect(ego_surf, (100, 110, 125), ego_surf.get_rect(), 2)
+
+        ego_title = self.font.render("EGOCENTRIC PATCH (UP = FWD)", True, (230, 235, 240))
+        self.window.blit(ego_title, (ego_x, 18))
+        self.window.blit(ego_surf, (ego_x, ego_y))
+
         pygame.display.flip()
         self.clock.tick(self.metadata["render_fps"])
 
+    def _render_egocentric_patch(self, patch: np.ndarray, display_size: int = 200) -> "pygame.Surface":
+        """
+        Converte la patch egocentrica [H, W] (0=libero, 0.5=sconosciuto, 1=occupato)
+        in una Surface Pygame ridimensionata.
+        """
+        import pygame
+
+        # Mappa in scala di grigi invertita:
+        # 0.0 (libero) -> 255 (bianco)
+        # 0.5 (sconosciuto) -> 127 (grigio)
+        # 1.0 (occupato) -> 0 (nero)
+        gray = ((1.0 - np.clip(patch, 0.0, 1.0)) * 255).astype(np.uint8)
+
+        # Pygame usa convenzione (larghezza=X, altezza=Y, 3 canali RGB)
+        rgb = np.stack([gray, gray, gray], axis=-1)
+        surf = pygame.surfarray.make_surface(rgb)
+
+        # Ridimensiona senza sfocatura (pixel netti)
+        surf = pygame.transform.scale(surf, (display_size, display_size))
+
+        # Disegna il robot al centro e una freccia verso "avanti" (+X locale)
+        center = display_size // 2
+        pygame.draw.circle(surf, (41, 128, 185), (center, center), 6)
+        pygame.draw.line(surf, (231, 76, 60), (center, center), (center + 14, center), 2)
+        pygame.draw.rect(surf, (50, 50, 50), surf.get_rect(), 2)  # bordo riquadro
+
+        return surf
+        
     def close(self):
         if self.window is not None:
             import pygame
