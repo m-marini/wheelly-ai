@@ -17,7 +17,10 @@ class WheellyEnv(gym.Env):
         num_aruco_markers: int = 4,
         goal_marker_id: int | None = None,
         front_lidar_stop_dist: float = 0.20,  # 20 cm safety threshold for front LiDAR motion inhibit
-        max_steps: int = 400,
+        dt: float = 0.1,                      # low-level physics & safety loop step [s] (100 ms -> 10 Hz)
+        telemetry_period: float = 0.5,        # telemetry transmission interval [s] (500 ms -> 2 Hz)
+        inference_period: float = 1.0,        # high-level policy / command watchdog timeout [s] (1000 ms -> 1 Hz)
+        max_steps: int = 400,                 # maximum number of inference/decision cycles
         render_mode: str | None = None,
     ):
         super().__init__()
@@ -26,6 +29,17 @@ class WheellyEnv(gym.Env):
         self.num_aruco_markers = num_aruco_markers
         self.goal_marker_id = goal_marker_id
         self.front_lidar_stop_dist = front_lidar_stop_dist
+
+        # Multi-rate timing configuration:
+        # - Physics & safety blocks: 100 ms (10 Hz)
+        # - Telemetry packet transmission: 500 ms (2 Hz)
+        # - Policy inference & command watchdog timeout: 1000 ms (1 Hz -> 10 physics substeps)
+        self.dt = dt
+        self.telemetry_period = telemetry_period
+        self.inference_period = inference_period
+        self.telemetry_interval_substeps = max(1, int(round(telemetry_period / dt)))
+        self.inference_substeps = max(1, int(round(inference_period / dt)))
+
         self.max_steps = max_steps
         self.render_mode = render_mode
 
@@ -50,7 +64,7 @@ class WheellyEnv(gym.Env):
         )
         self.controller = RobotActionController(self.physics)
 
-        # Telemetry has 17 elements:
+        # Telemetry has 17 elements, updated and transmitted every 500 ms (zero-order hold between packets):
         # [0..7]   8 kinematic/goal values
         # [8..9]   2 bumper states (front_bumper, rear_bumper)
         # [10..11] 2 safety motion inhibit flags (block_forward, block_backward)
@@ -64,12 +78,21 @@ class WheellyEnv(gym.Env):
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
+        self.physics_substep: int = 0
+        self.last_telemetry: np.ndarray = np.zeros(17, dtype=np.float32)
+        self.last_telemetry_time: float = 0.0
+        self.telemetry_updated: bool = False
+
+        # Watchdog state: if no command is refreshed within 1000 ms, robot halts and centres head to front (0 rad)
+        self.command_received_this_cycle: bool = False
+        self.watchdog_triggered: bool = False
+
         self.window = None
         self.clock = None
 
     def set_command(self, command: ActionType | str, **kwargs) -> None:
         """
-        Configure a high-level robot command on the internal controller:
+        Configure a high-level robot command on the internal controller and refresh the 1000 ms watchdog:
         - 'halt' / ActionType.HALT
         - 'move_to_point' / ActionType.MOVE_TO_POINT (target_xy=(x, y), reverse=False)
         - 'rotate_to_angle' / ActionType.ROTATE_TO_ANGLE (target_theta=rad)
@@ -80,7 +103,7 @@ class WheellyEnv(gym.Env):
             command = ActionType[command.upper()]
 
         if command == ActionType.HALT:
-            self.controller.set_halt()
+            self.controller.set_halt(centre_head=bool(kwargs.get("centre_head", False)))
         elif command == ActionType.MOVE_TO_POINT:
             self.controller.set_move_to_point(**kwargs)
         elif command == ActionType.ROTATE_TO_ANGLE:
@@ -92,10 +115,17 @@ class WheellyEnv(gym.Env):
         else:
             raise ValueError(f"Unsupported command: {command}")
 
+        self.command_received_this_cycle = True
+        self.watchdog_triggered = False
+
     def step_command(self):
-        """Advance one simulation step using the currently active high-level controller command."""
-        action, _ = self.controller.compute_action(self.state)
-        return self.step(action)
+        """
+        Advance one 1000 ms inference cycle.
+        If set_command() was called before step_command(), executes that command for 1000 ms;
+        if no command was sent within the 1000 ms window, the watchdog halts the robot and
+        centres the turret forward (0.0 rad).
+        """
+        return self.step(action=None, use_controller=True)
 
     def _compute_motion_blocks(
         self,
@@ -189,11 +219,24 @@ class WheellyEnv(gym.Env):
 
         return np.stack([occ_patch, goal_channel.astype(np.float32)], axis=0)
 
+    def _sample_fresh_telemetry(self) -> np.ndarray:
+        """Sample a fresh 17-element telemetry packet at the current robot state."""
+        base_telemetry = self.sensors.compute_telemetry(
+            self.state, self.goal, self.obstacles,
+            self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
+        )
+        block_flags = np.array([float(self.block_forward), float(self.block_backward)], dtype=np.float32)
+        action_status = self.controller.get_telemetry_vector()
+        return np.concatenate([base_telemetry, block_flags, action_status], axis=0).astype(np.float32)
+
     def reset(self, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         self.current_step = 0
+        self.physics_substep = 0
         self.mapper.reset()
         self.controller.reset()
+        self.command_received_this_cycle = False
+        self.watchdog_triggered = False
 
         obs_list = []
         while len(obs_list) < self.num_obstacles:
@@ -228,6 +271,11 @@ class WheellyEnv(gym.Env):
             rear_bumper=rear_bumper,
         )
 
+        # Transmit initial telemetry packet at t = 0.0 s
+        self.last_telemetry = self._sample_fresh_telemetry()
+        self.last_telemetry_time = 0.0
+        self.telemetry_updated = True
+
         return self._get_obs(lidar_obs=init_lidar), {}
 
     def _get_obs(self, lidar_obs: np.ndarray | None = None):
@@ -235,26 +283,101 @@ class WheellyEnv(gym.Env):
         if lidar_obs is None:
             lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
 
-        base_telemetry = self.sensors.compute_telemetry(
-            self.state, self.goal, self.obstacles,
-            self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
-        )
-        block_flags = np.array([float(self.block_forward), float(self.block_backward)], dtype=np.float32)
-        action_status = self.controller.get_telemetry_vector()
-        telemetry = np.concatenate([base_telemetry, block_flags, action_status], axis=0)
-
         return {
             "grid": self._compute_discovered_grid(x, y, theta),
             "lidar": lidar_obs,
             "aruco": self.sensors.compute_aruco_obs(x, y, theta, head_angle, self.aruco_markers, self.obstacles),
-            "telemetry": telemetry,
+            "telemetry": self.last_telemetry.copy(),
         }
 
-    def step(self, action):
+    def _step_physics_once(self, raw_action: np.ndarray) -> tuple[bool, bool, bool, np.ndarray]:
+        """Execute a single 100 ms low-level physics, safety block, telemetry (500 ms), and SLAM substep."""
+        self.physics_substep += 1
+
+        safe_action = self._apply_motion_blocks(raw_action, self.block_forward, self.block_backward)
+
+        prev_state = self.state.copy()
+        next_state = self.physics.step(self.state, safe_action, dt=self.dt)
+
+        # Prevent residual linear momentum from advancing into a blocked direction
+        if (self.block_forward and next_state[3] > 0.0) or (self.block_backward and next_state[3] < 0.0):
+            next_state = self.physics.step(
+                np.array([prev_state[0], prev_state[1], prev_state[2], 0.0, prev_state[4], prev_state[5]], dtype=np.float32),
+                safe_action,
+                dt=self.dt,
+            )
+
+        x, y, theta, _, _, head_angle = next_state
+        collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
+
+        if collision:
+            self.state = np.array(
+                [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4] * 0.5, next_state[5]],
+                dtype=np.float32,
+            )
+            x, y, theta, head_angle = (
+                float(self.state[0]),
+                float(self.state[1]),
+                float(self.state[2]),
+                float(self.state[5]),
+            )
+        else:
+            self.state = next_state
+
+        lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
+        front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        self.block_forward, self.block_backward = self._compute_motion_blocks(
+            front_bumper, rear_bumper, lidar_obs
+        )
+
+        self.mapper.update(
+            x, y, theta, head_angle, lidar_obs,
+            block_forward=self.block_forward,
+            block_backward=self.block_backward,
+            front_bumper=front_bumper,
+            rear_bumper=rear_bumper,
+        )
+
+        # Transmit a new telemetry packet every 500 ms (every 5 physics substeps)
+        sim_time = round(self.physics_substep * self.dt, 6)
+        if (self.physics_substep % self.telemetry_interval_substeps) == 0:
+            self.last_telemetry = self._sample_fresh_telemetry()
+            self.last_telemetry_time = sim_time
+            self.telemetry_updated = True
+        else:
+            self.telemetry_updated = False
+
+        if self.render_mode == "human":
+            self.render()
+
+        return collision, front_bumper, rear_bumper, lidar_obs
+
+    def step(self, action: np.ndarray | None = None, use_controller: bool = False):
+        """
+        Advance one 1000 ms inference cycle (10 physics substeps of 100 ms each).
+        Watchdog behaviour:
+        - If neither a raw `action` nor a `set_command()` call was received for this 1000 ms cycle,
+          the robot automatically triggers `HALT` and centres the turret to 0.0 rad (front).
+        """
         self.current_step += 1
 
-        # If direct low-level actions are passed without using step_command(), infer motion/head state
-        if self.controller.command_type == ActionType.HALT and np.any(np.abs(action) > 1e-3):
+        has_new_raw_action = (not use_controller) and (action is not None)
+        has_new_command = self.command_received_this_cycle
+
+        # Consume the command flag for this 1000 ms window
+        self.command_received_this_cycle = False
+
+        if not has_new_raw_action and not has_new_command:
+            # Watchdog timeout (1000 ms elapsed without a new command): stop chassis & centre turret forward
+            self.controller.set_halt(centre_head=True)
+            self.watchdog_triggered = True
+            active_use_controller = True
+        else:
+            self.watchdog_triggered = False
+            active_use_controller = bool(use_controller or action is None)
+
+        # Infer motion/head state if external policy passes raw motor actions directly
+        if not active_use_controller and action is not None:
             u_left, u_right, head_w = float(action[0]), float(action[1]), float(action[2])
             net_drive = 0.5 * (u_left + u_right)
             diff_drive = 0.5 * (u_right - u_left)
@@ -275,75 +398,55 @@ class WheellyEnv(gym.Env):
                 self.controller.head_control_state = 0
                 self.controller.head_action_done = True
 
-        # Apply active motion inhibit flags before stepping physics
-        safe_action = self._apply_motion_blocks(action, self.block_forward, self.block_backward)
+        any_collision = False
+        any_front_bumper = False
+        any_rear_bumper = False
+        goal_reached = False
+        lidar_obs = None
 
-        prev_state = self.state.copy()
-        next_state = self.physics.step(self.state, safe_action)
+        for _ in range(self.inference_substeps):
+            if active_use_controller:
+                sub_action, _ = self.controller.compute_action(self.state, dt=self.dt)
+            else:
+                sub_action = action
 
-        # Prevent residual linear momentum from advancing into a blocked direction
-        if (self.block_forward and next_state[3] > 0.0) or (self.block_backward and next_state[3] < 0.0):
-            next_state = self.physics.step(
-                np.array([prev_state[0], prev_state[1], prev_state[2], 0.0, prev_state[4], prev_state[5]], dtype=np.float32),
-                safe_action,
-            )
+            collision, front_bumper, rear_bumper, lidar_obs = self._step_physics_once(sub_action)
+            any_collision = any_collision or collision
+            any_front_bumper = any_front_bumper or front_bumper
+            any_rear_bumper = any_rear_bumper or rear_bumper
 
-        x, y, theta, _, _, head_angle = next_state
+            dist_now = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
+            if dist_now < (self.physics.robot_radius + 0.25):
+                goal_reached = True
+                break
 
+        x, y, theta, _, _, head_angle = self.state
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
-        collision = self.physics.check_collision(x, y, self.obstacles, self.world_size)
 
-        if collision:
-            self.state = np.array(
-                [prev_state[0], prev_state[1], next_state[2], 0.0, next_state[4] * 0.5, next_state[5]],
-                dtype=np.float32,
-            )
-            x, y, theta, head_angle = (
-                float(self.state[0]),
-                float(self.state[1]),
-                float(self.state[2]),
-                float(self.state[5]),
-            )
-            dist = self.prev_dist
-        else:
-            self.state = next_state
-
-        lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
-        front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
-        self.block_forward, self.block_backward = self._compute_motion_blocks(
-            front_bumper, rear_bumper, lidar_obs
-        )
-
-        self.mapper.update(
-            x, y, theta, head_angle, lidar_obs,
-            block_forward=self.block_forward,
-            block_backward=self.block_backward,
-            front_bumper=front_bumper,
-            rear_bumper=rear_bumper,
-        )
-
-        aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
-        bumper_hit = front_bumper or rear_bumper
-        goal_reached = dist < (self.physics.robot_radius + 0.25)
-
-        reward = (self.prev_dist - dist) * 2.0 - 0.01
+        reward = (self.prev_dist - dist) * 2.0 - 0.05
         self.prev_dist = dist
 
-        if collision or bumper_hit:
+        if any_collision or any_front_bumper or any_rear_bumper:
             reward -= 2.0
         if goal_reached:
             reward += 25.0
 
         terminated = bool(goal_reached)
         truncated = bool(self.current_step >= self.max_steps)
+        sim_time = round(self.physics_substep * self.dt, 6)
 
-        if self.render_mode == "human":
-            self.render()
+        aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
 
         info = {
+            "sim_time": sim_time,
+            "inference_step": self.current_step,
+            "physics_substep": self.physics_substep,
+            "watchdog_triggered": self.watchdog_triggered,
+            "telemetry_updated": self.telemetry_updated,
+            "telemetry_age_ms": round((sim_time - self.last_telemetry_time) * 1000.0, 1),
             "is_success": goal_reached,
-            "front_bumper": front_bumper,
-            "rear_bumper": rear_bumper,
+            "front_bumper": any_front_bumper,
+            "rear_bumper": any_rear_bumper,
             "block_forward": self.block_forward,
             "block_backward": self.block_backward,
             "command_type": self.controller.command_type.name,
@@ -365,7 +468,7 @@ class WheellyEnv(gym.Env):
             pygame.init()
             pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (25-deg Dual LiDAR + SLAM + ArUco + Action Telemetry)")
+            pygame.display.set_caption("Wheelly Simulator (10Hz Physics | 2Hz Telemetry | 1Hz Watchdog)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
@@ -491,13 +594,16 @@ class WheellyEnv(gym.Env):
             (int((hx + 0.16 * np.cos(theta + head_angle)) * scale), int((hy + 0.16 * np.sin(theta + head_angle)) * scale)), 3,
         )
 
-        # HUD overlay showing active action states
+        # HUD overlay showing multi-rate clocks and watchdog status
+        sim_time = self.physics_substep * self.dt
+        wdg_tag = " | WDG:TIMEOUT" if self.watchdog_triggered else ""
         hud_text = (
+            f"T:{sim_time:5.1f}s (INF#{self.current_step}) | "
             f"CMD:{self.controller.command_type.name} | "
-            f"BODY:{self.controller.body_motion_state} (done={int(self.controller.body_action_done)}) | "
-            f"HEAD:{self.controller.head_control_state} (done={int(self.controller.head_action_done)})"
+            f"BODY:{self.controller.body_motion_state}({int(self.controller.body_action_done)}) | "
+            f"HEAD:{self.controller.head_control_state}({int(self.controller.head_action_done)}){wdg_tag}"
         )
-        hud_surf = self.font.render(hud_text, True, (30, 35, 45))
+        hud_surf = self.font.render(hud_text, True, (192, 57, 43) if self.watchdog_triggered else (30, 35, 45))
         self.window.blit(hud_surf, (8, 8))
 
         pygame.display.flip()

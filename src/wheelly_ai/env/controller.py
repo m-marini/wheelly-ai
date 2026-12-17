@@ -47,6 +47,7 @@ class RobotActionController:
         self.reverse: bool = False
         self.use_rear_head: bool = False
         self.assist_body_rotation: bool = True
+        self.centre_head_on_halt: bool = False
 
         # Telemetry status flags:
         # body_motion_state: 0 = HALT/IDLE, 1 = MOVING_FORWARD, -1 = MOVING_BACKWARD, 2 = ROTATING
@@ -60,19 +61,28 @@ class RobotActionController:
 
     def reset(self) -> None:
         """Reset controller to HALT state."""
-        self.set_halt()
+        self.set_halt(centre_head=False)
 
-    def set_halt(self) -> None:
-        """Command the robot and turret to brake and come to a full stop."""
+    def set_halt(self, centre_head: bool = False) -> None:
+        """
+        Command the robot chassis to brake and come to a full stop.
+        If centre_head is True (e.g. watchdog timeout), also return the turret to 0.0 rad (front).
+        """
         self.command_type = ActionType.HALT
+        self.centre_head_on_halt = bool(centre_head)
         self.body_motion_state = 0
         self.body_action_done = False
-        self.head_control_state = 0
-        self.head_action_done = True
+        if self.centre_head_on_halt:
+            self.head_control_state = 1
+            self.head_action_done = False
+        else:
+            self.head_control_state = 0
+            self.head_action_done = True
 
     def set_move_to_point(self, target_xy: tuple[float, float] | np.ndarray, reverse: bool = False) -> None:
         """Command the robot to drive forward (reverse=False) or backward (reverse=True) to target_xy."""
         self.command_type = ActionType.MOVE_TO_POINT
+        self.centre_head_on_halt = False
         self.target_point = np.asarray(target_xy, dtype=np.float32)
         self.reverse = bool(reverse)
         self.body_motion_state = -1 if self.reverse else 1
@@ -83,6 +93,7 @@ class RobotActionController:
     def set_rotate_to_angle(self, target_theta: float) -> None:
         """Command the robot chassis to rotate in place to global heading target_theta [rad]."""
         self.command_type = ActionType.ROTATE_TO_ANGLE
+        self.centre_head_on_halt = False
         self.target_angle = _wrap_angle(float(target_theta))
         self.body_motion_state = 2
         self.body_action_done = False
@@ -92,6 +103,7 @@ class RobotActionController:
     def set_head_relative_angle(self, rel_angle: float) -> None:
         """Command the turret to rotate to rel_angle [rad] relative to the robot chassis."""
         self.command_type = ActionType.ROTATE_HEAD_RELATIVE
+        self.centre_head_on_halt = False
         self.target_angle = float(
             np.clip(_wrap_angle(float(rel_angle)), -self.physics.max_head_angle, self.physics.max_head_angle)
         )
@@ -112,6 +124,7 @@ class RobotActionController:
         the turret's +/- 65 deg mechanical limit, the chassis rotates to bring it into range.
         """
         self.command_type = ActionType.POINT_HEAD_AT
+        self.centre_head_on_halt = False
         self.target_point = np.asarray(target_xy, dtype=np.float32)
         self.use_rear_head = bool(use_rear)
         self.assist_body_rotation = bool(assist_body_rotation)
@@ -166,7 +179,7 @@ class RobotActionController:
         """
         x, y, theta, curr_v, curr_w, head_angle = [float(val) for val in state]
 
-        # 1. HALT: active braking on linear and angular velocities
+        # 1. HALT: active braking on linear and angular velocities (+ optional front head centring)
         if self.command_type == ActionType.HALT:
             net_drive = float(np.clip(-3.0 * (curr_v / self.physics.max_v), -1.0, 1.0))
             diff_drive = float(np.clip(-2.5 * (curr_w / self.physics.max_w), -1.0, 1.0))
@@ -175,6 +188,13 @@ class RobotActionController:
             is_stopped = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
             self.body_motion_state = 0
             self.body_action_done = bool(is_stopped)
+
+            if self.centre_head_on_halt:
+                head_w_norm, head_done = self._compute_head_servo(head_angle, 0.0, dt)
+                self.head_control_state = 0 if head_done else 1
+                self.head_action_done = bool(head_done)
+                return np.array([u_left, u_right, head_w_norm], dtype=np.float32), bool(is_stopped and head_done)
+
             self.head_control_state = 0
             self.head_action_done = True
             return np.array([u_left, u_right, 0.0], dtype=np.float32), is_stopped
@@ -211,7 +231,7 @@ class RobotActionController:
 
             if abs(heading_err) > np.deg2rad(60.0):
                 net_drive = float(np.clip(-2.0 * (curr_v / self.physics.max_v), -0.5, 0.5))
-                self.body_motion_state = 2  # Turning in place to align before translating
+                self.body_motion_state = 2
             else:
                 self.body_motion_state = -1 if self.reverse else 1
 
