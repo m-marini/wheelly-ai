@@ -15,6 +15,7 @@ class WheellyEnv(gym.Env):
         num_obstacles: int = 8,
         num_aruco_markers: int = 4,
         goal_marker_id: int | None = None,
+        front_lidar_stop_dist: float = 0.20,  # 20 cm safety threshold for front LiDAR motion inhibit
         max_steps: int = 400,
         render_mode: str | None = None,
     ):
@@ -23,6 +24,7 @@ class WheellyEnv(gym.Env):
         self.num_obstacles = num_obstacles
         self.num_aruco_markers = num_aruco_markers
         self.goal_marker_id = goal_marker_id
+        self.front_lidar_stop_dist = front_lidar_stop_dist
         self.max_steps = max_steps
         self.render_mode = render_mode
 
@@ -38,21 +40,70 @@ class WheellyEnv(gym.Env):
             world_size=self.world_size,
             resolution=self.sensors.grid_resolution,
             max_lidar_range=self.sensors.max_lidar_range,
+            lidar_fov=self.sensors.lidar_fov,
+            num_cone_rays=self.sensors.num_lidar_subrays,
+            robot_radius=self.physics.robot_radius,
             head_offset=tuple(self.physics.head_offset),
             lidar_radius=self.sensors.lidar_radius,
             ray_offsets=tuple(self.sensors.ray_offsets),
         )
 
+        # Telemetry has 12 elements:
+        # 8 kinematic/goal + 2 bumpers (front, rear) + 2 motion inhibit flags (block_forward, block_backward)
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
             "aruco": spaces.Box(-1.0, 1.0, shape=(self.sensors.max_aruco_markers, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(10,), dtype=np.float32),
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(12,), dtype=np.float32),
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
         self.window = None
         self.clock = None
+
+    def _compute_motion_blocks(
+        self,
+        front_bumper: bool,
+        rear_bumper: bool,
+        lidar_obs: np.ndarray,
+    ) -> tuple[bool, bool]:
+        """
+        Compute firmware/safety motion inhibit signals:
+        - block_forward: triggered by front bumper OR front LiDAR (ray 0) distance < 20 cm.
+        - block_backward: triggered by rear bumper.
+        """
+        front_lidar_dist = float(lidar_obs[0, 0]) * self.sensors.max_lidar_range
+        front_lidar_blocked = front_lidar_dist < self.front_lidar_stop_dist
+
+        block_forward = bool(front_bumper or front_lidar_blocked)
+        block_backward = bool(rear_bumper)
+        return block_forward, block_backward
+
+    def _apply_motion_blocks(
+        self,
+        action: np.ndarray,
+        block_forward: bool,
+        block_backward: bool,
+    ) -> np.ndarray:
+        """
+        Enforce safety motion blocks on motor force commands [u_left, u_right, head_w]:
+        - If block_forward is active, clamp net forward drive (u_left + u_right <= 0)
+          whilst still allowing in-place rotation or reversing.
+        - If block_backward is active, clamp net reverse drive (u_left + u_right >= 0).
+        """
+        filtered = np.asarray(action, dtype=np.float32).copy()
+        u_left, u_right = float(filtered[0]), float(filtered[1])
+        net_drive = 0.5 * (u_left + u_right)
+        diff_drive = 0.5 * (u_right - u_left)
+
+        if block_forward and net_drive > 0.0:
+            net_drive = 0.0
+        if block_backward and net_drive < 0.0:
+            net_drive = 0.0
+
+        filtered[0] = float(np.clip(net_drive - diff_drive, -1.0, 1.0))
+        filtered[1] = float(np.clip(net_drive + diff_drive, -1.0, 1.0))
+        return filtered
 
     def _spawn_aruco_markers(self, options: dict | None = None) -> np.ndarray:
         """
@@ -133,10 +184,20 @@ class WheellyEnv(gym.Env):
         self.aruco_markers = self._spawn_aruco_markers(options)
         self.prev_dist = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
 
-        # Initial LiDAR scan at spawn pose
         x, y, theta, _, _, head_angle = self.state
         init_lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
-        self.mapper.update_from_lidar(x, y, theta, head_angle, init_lidar)
+        front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        self.block_forward, self.block_backward = self._compute_motion_blocks(
+            front_bumper, rear_bumper, init_lidar
+        )
+
+        self.mapper.update(
+            x, y, theta, head_angle, init_lidar,
+            block_forward=self.block_forward,
+            block_backward=self.block_backward,
+            front_bumper=front_bumper,
+            rear_bumper=rear_bumper,
+        )
 
         return self._get_obs(lidar_obs=init_lidar), {}
 
@@ -145,20 +206,36 @@ class WheellyEnv(gym.Env):
         if lidar_obs is None:
             lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
 
+        base_telemetry = self.sensors.compute_telemetry(
+            self.state, self.goal, self.obstacles,
+            self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
+        )
+        block_flags = np.array([float(self.block_forward), float(self.block_backward)], dtype=np.float32)
+        telemetry = np.concatenate([base_telemetry, block_flags], axis=0)
+
         return {
             "grid": self._compute_discovered_grid(x, y, theta),
             "lidar": lidar_obs,
             "aruco": self.sensors.compute_aruco_obs(x, y, theta, head_angle, self.aruco_markers, self.obstacles),
-            "telemetry": self.sensors.compute_telemetry(
-                self.state, self.goal, self.obstacles,
-                self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
-            ),
+            "telemetry": telemetry,
         }
 
     def step(self, action):
         self.current_step += 1
+
+        # Apply active motion inhibit flags before stepping physics
+        safe_action = self._apply_motion_blocks(action, self.block_forward, self.block_backward)
+
         prev_state = self.state.copy()
-        next_state = self.physics.step(self.state, action)
+        next_state = self.physics.step(self.state, safe_action)
+
+        # Prevent residual linear momentum from advancing into a blocked direction
+        if (self.block_forward and next_state[3] > 0.0) or (self.block_backward and next_state[3] < 0.0):
+            next_state = self.physics.step(
+                np.array([prev_state[0], prev_state[1], prev_state[2], 0.0, prev_state[4], prev_state[5]], dtype=np.float32),
+                safe_action,
+            )
+
         x, y, theta, _, _, head_angle = next_state
 
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
@@ -179,11 +256,22 @@ class WheellyEnv(gym.Env):
         else:
             self.state = next_state
 
-        # Update occupancy map with current LiDAR reading
+        # Compute sensor observations and safety blocks at the new pose
         lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
-        self.mapper.update_from_lidar(x, y, theta, head_angle, lidar_obs)
-
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
+        self.block_forward, self.block_backward = self._compute_motion_blocks(
+            front_bumper, rear_bumper, lidar_obs
+        )
+
+        # Update occupancy map fusing 25-degree LiDAR cones and motion inhibit / bumper signals
+        self.mapper.update(
+            x, y, theta, head_angle, lidar_obs,
+            block_forward=self.block_forward,
+            block_backward=self.block_backward,
+            front_bumper=front_bumper,
+            rear_bumper=rear_bumper,
+        )
+
         aruco_detections = self.sensors.detect_aruco(x, y, theta, head_angle, self.aruco_markers, self.obstacles)
         bumper_hit = front_bumper or rear_bumper
         goal_reached = dist < (self.physics.robot_radius + 0.25)
@@ -206,6 +294,8 @@ class WheellyEnv(gym.Env):
             "is_success": goal_reached,
             "front_bumper": front_bumper,
             "rear_bumper": rear_bumper,
+            "block_forward": self.block_forward,
+            "block_backward": self.block_backward,
             "aruco_detections": aruco_detections,
             "occupancy_map": self.mapper.get_probability_map(),
         }
@@ -220,7 +310,7 @@ class WheellyEnv(gym.Env):
             pygame.init()
             pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (2-Ray Turret + SLAM Map + ArUco + 6-Bumper)")
+            pygame.display.set_caption("Wheelly Simulator (25-deg Dual LiDAR + SLAM + ArUco + Safety Blocks)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
@@ -231,17 +321,22 @@ class WheellyEnv(gym.Env):
             for iy in range(self.mapper.grid_dim):
                 p = float(prob_map[ix, iy])
                 if abs(p - 0.5) < 0.05:
-                    col = (225, 227, 232)  # Unknown area
+                    col = (225, 227, 232)
                 elif p >= 0.5:
                     shade = int(225 - (p - 0.5) * 2.0 * 140)
-                    col = (shade, shade, shade + 10)  # Discovered obstacle
+                    col = (shade, shade, shade + 10)
                 else:
                     shade = int(225 + (0.5 - p) * 2.0 * 30)
-                    col = (shade, shade, min(255, shade + 5))  # Explored free space
+                    col = (shade, shade, min(255, shade + 5))
                 pygame.draw.rect(
                     self.window,
                     col,
-                    pygame.Rect(int(ix * self.mapper.resolution * scale), int(iy * self.mapper.resolution * scale), cell_px, cell_px),
+                    pygame.Rect(
+                        int(ix * self.mapper.resolution * scale),
+                        int(iy * self.mapper.resolution * scale),
+                        cell_px,
+                        cell_px,
+                    ),
                 )
 
         # Ground-truth obstacle outlines
@@ -288,30 +383,45 @@ class WheellyEnv(gym.Env):
             label = self.font.render(f"#{int(m_id)}", True, m_col)
             self.window.blit(label, (m_pos[0] + 8, m_pos[1] - 6))
 
-        # Draw LiDAR rays from emitters 1.5 cm from head centre
+        # Draw 25-degree FOV cones for both LiDARs starting 1.5 cm from head centre
         ox, oy, _, ray_world_angles = self.sensors.get_lidar_origins(x, y, theta, head_angle)
         lidar = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
+        half_fov = self.sensors.lidar_half_fov
         for idx, (dist_norm, _, _) in enumerate(lidar):
             d = float(dist_norm) * self.sensors.max_lidar_range
             sx, sy = float(ox[idx]), float(oy[idx])
-            ex = sx + d * float(np.cos(ray_world_angles[idx]))
-            ey = sy + d * float(np.sin(ray_world_angles[idx]))
-            pygame.draw.line(
-                self.window, (220, 60, 60),
-                (int(sx * scale), int(sy * scale)),
-                (int(ex * scale), int(ey * scale)), 2,
+            base_angle = float(ray_world_angles[idx])
+            ray_col = (243, 156, 18) if (idx == 0 and d < self.front_lidar_stop_dist) else (220, 60, 60)
+
+            p_start = (int(sx * scale), int(sy * scale))
+            p_edge_l = (
+                int((sx + d * np.cos(base_angle + half_fov)) * scale),
+                int((sy + d * np.sin(base_angle + half_fov)) * scale),
             )
+            p_edge_r = (
+                int((sx + d * np.cos(base_angle - half_fov)) * scale),
+                int((sy + d * np.sin(base_angle - half_fov)) * scale),
+            )
+            p_centre = (
+                int((sx + d * np.cos(base_angle)) * scale),
+                int((sy + d * np.sin(base_angle)) * scale),
+            )
+            pygame.draw.line(self.window, ray_col, p_start, p_edge_l, 1)
+            pygame.draw.line(self.window, ray_col, p_start, p_edge_r, 1)
+            pygame.draw.line(self.window, ray_col, p_edge_l, p_edge_r, 1)
+            pygame.draw.line(self.window, ray_col, p_start, p_centre, 2)
 
         rx, ry = int(x * scale), int(y * scale)
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
 
-        # Render bumper activation arcs
+        # Render safety motion inhibit arcs (red if bumper triggered, orange if LiDAR < 20 cm)
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
-        if front_bumper:
-            pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta - np.pi / 2, -theta + np.pi / 2, 4)
-        if rear_bumper:
+        if self.block_forward:
+            arc_col = (231, 76, 60) if front_bumper else (243, 156, 18)
+            pygame.draw.arc(self.window, arc_col, bumper_rect, -theta - np.pi / 2, -theta + np.pi / 2, 4)
+        if self.block_backward:
             pygame.draw.arc(self.window, (231, 76, 60), bumper_rect, -theta + np.pi / 2, -theta + 3 * np.pi / 2, 4)
 
         # Body heading indicator

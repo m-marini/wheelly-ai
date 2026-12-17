@@ -4,13 +4,15 @@ import numpy as np
 class SensorSuite:
     def __init__(
         self,
-        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),  # 2 diametrically opposed rays
+        ray_offsets: tuple[float, float] = (0.0, float(np.pi)),  # 2 diametrically opposed LiDAR sensors
+        lidar_fov: float = float(np.deg2rad(25.0)),             # 25 deg beam cone FOV per LiDAR (+/- 12.5 deg)
+        num_lidar_subrays: int = 5,                             # sub-rays sampled across the 25 deg cone
         max_lidar_range: float = 2.0,
         grid_size: int = 69,
         grid_resolution: float = 0.20,  # 20 cm per cell (13.8 m x 13.8 m window)
         robot_radius: float = 0.18,
         head_offset: tuple[float, float] = (0.08, 0.0),
-        lidar_radius: float = 0.015,    # 1.5 cm from head centre along each ray direction
+        lidar_radius: float = 0.015,    # 1.5 cm from head centre along each sensor direction
         camera_offset: float = 0.015,   # 1.5 cm forward from head centre along head heading
         camera_fov: float = float(np.deg2rad(60.0)),  # 60 deg total horizontal FOV (+/- 30 deg)
         max_aruco_range: float = 2.0,   # 2.0 m detection sensitivity
@@ -21,6 +23,16 @@ class SensorSuite:
     ):
         self.ray_offsets = np.array(ray_offsets, dtype=np.float32)
         self.num_rays = len(self.ray_offsets)
+        self.lidar_fov = lidar_fov
+        self.lidar_half_fov = 0.5 * lidar_fov
+        self.num_lidar_subrays = max(1, int(num_lidar_subrays))
+        if self.num_lidar_subrays == 1 or self.lidar_fov <= 0.0:
+            self.lidar_subray_offsets = np.array([0.0], dtype=np.float32)
+        else:
+            self.lidar_subray_offsets = np.linspace(
+                -self.lidar_half_fov, self.lidar_half_fov, self.num_lidar_subrays, dtype=np.float32
+            )
+
         self.max_lidar_range = max_lidar_range
         self.grid_size = grid_size
         self.grid_resolution = grid_resolution
@@ -220,13 +232,11 @@ class SensorSuite:
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
         """
-        Cast rays from the individual emitters (ox, oy) offset by 1.5 cm from the head centre.
-        Return: for each of the 2 rays -> [dist_norm, sin(rel_angle), cos(rel_angle)]
+        Cast a 25-degree FOV cone (sampled with num_lidar_subrays) from each of the 2 LiDARs
+        offset by 1.5 cm from the head centre, returning the minimum distance within each cone.
+        Return: for each of the 2 LiDARs -> [dist_norm, sin(rel_angle), cos(rel_angle)]
         """
         ox, oy, rel_angles, world_angles = self.get_lidar_origins(x, y, theta, head_angle)
-
-        dx = np.cos(world_angles)
-        dy = np.sin(world_angles)
 
         walls = np.array([
             [-1.0, -1.0, world_size + 1.0, 0.0],
@@ -236,21 +246,28 @@ class SensorSuite:
         ], dtype=np.float32)
         all_boxes = np.vstack([obstacles, walls]) if len(obstacles) > 0 else walls
 
-        inv_dx = np.where(np.abs(dx) > 1e-8, 1.0 / dx, 1e8)[:, None]
-        inv_dy = np.where(np.abs(dy) > 1e-8, 1.0 / dy, 1e8)[:, None]
+        # Expand each sensor's optical axis into a cone of sub-rays across +/- 12.5 deg
+        cone_angles = world_angles[:, None] + self.lidar_subray_offsets[None, :]  # (num_rays, num_subrays)
+        dx = np.cos(cone_angles)
+        dy = np.sin(cone_angles)
 
-        # Each ray originates from its own sensor position (ox[i], oy[i])
-        t1 = (all_boxes[None, :, 0] - ox[:, None]) * inv_dx
-        t2 = (all_boxes[None, :, 2] - ox[:, None]) * inv_dx
-        t3 = (all_boxes[None, :, 1] - oy[:, None]) * inv_dy
-        t4 = (all_boxes[None, :, 3] - oy[:, None]) * inv_dy
+        inv_dx = np.where(np.abs(dx) > 1e-8, 1.0 / dx, 1e8)[:, :, None]
+        inv_dy = np.where(np.abs(dy) > 1e-8, 1.0 / dy, 1e8)[:, :, None]
+
+        # Broadcast sensor origins (num_rays, 1, 1) against AABB boxes (1, 1, num_boxes)
+        t1 = (all_boxes[None, None, :, 0] - ox[:, None, None]) * inv_dx
+        t2 = (all_boxes[None, None, :, 2] - ox[:, None, None]) * inv_dx
+        t3 = (all_boxes[None, None, :, 1] - oy[:, None, None]) * inv_dy
+        t4 = (all_boxes[None, None, :, 3] - oy[:, None, None]) * inv_dy
 
         tmin = np.maximum(np.minimum(t1, t2), np.minimum(t3, t4))
         tmax = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
 
         hit = (tmax >= 0.0) & (tmin <= tmax) & (tmin >= 0.0)
         distances = np.where(hit, tmin, self.max_lidar_range)
-        min_dist = np.clip(np.min(distances, axis=1), 0.0, self.max_lidar_range)
+
+        # Single-zone ToF LiDAR returns the closest obstacle detected inside its 25 deg FOV cone
+        min_dist = np.clip(np.min(distances, axis=(1, 2)), 0.0, self.max_lidar_range)
         dist_norm = (min_dist / self.max_lidar_range).astype(np.float32)
 
         return np.stack([dist_norm, np.sin(rel_angles), np.cos(rel_angles)], axis=1).astype(np.float32)
