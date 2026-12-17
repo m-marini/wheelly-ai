@@ -4,6 +4,7 @@ import numpy as np
 from .physics import RobotPhysics
 from .sensors import SensorSuite
 from .mapper import OccupancyMapper
+from .controller import RobotActionController, ActionType
 
 
 class WheellyEnv(gym.Env):
@@ -47,19 +48,54 @@ class WheellyEnv(gym.Env):
             lidar_radius=self.sensors.lidar_radius,
             ray_offsets=tuple(self.sensors.ray_offsets),
         )
+        self.controller = RobotActionController(self.physics)
 
-        # Telemetry has 12 elements:
-        # 8 kinematic/goal + 2 bumpers (front, rear) + 2 motion inhibit flags (block_forward, block_backward)
+        # Telemetry has 17 elements:
+        # [0..7]   8 kinematic/goal values
+        # [8..9]   2 bumper states (front_bumper, rear_bumper)
+        # [10..11] 2 safety motion inhibit flags (block_forward, block_backward)
+        # [12..16] 5 controller action status values:
+        #          [command_type_norm, body_motion_state_norm, body_action_done, head_control_state_norm, head_action_done]
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
             "aruco": spaces.Box(-1.0, 1.0, shape=(self.sensors.max_aruco_markers, 3), dtype=np.float32),
-            "telemetry": spaces.Box(-1.0, 1.0, shape=(12,), dtype=np.float32),
+            "telemetry": spaces.Box(-1.0, 1.0, shape=(17,), dtype=np.float32),
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
         self.window = None
         self.clock = None
+
+    def set_command(self, command: ActionType | str, **kwargs) -> None:
+        """
+        Configure a high-level robot command on the internal controller:
+        - 'halt' / ActionType.HALT
+        - 'move_to_point' / ActionType.MOVE_TO_POINT (target_xy=(x, y), reverse=False)
+        - 'rotate_to_angle' / ActionType.ROTATE_TO_ANGLE (target_theta=rad)
+        - 'rotate_head_relative' / ActionType.ROTATE_HEAD_RELATIVE (rel_angle=rad)
+        - 'point_head_at' / ActionType.POINT_HEAD_AT (target_xy=(x, y), use_rear=False, assist_body_rotation=True)
+        """
+        if isinstance(command, str):
+            command = ActionType[command.upper()]
+
+        if command == ActionType.HALT:
+            self.controller.set_halt()
+        elif command == ActionType.MOVE_TO_POINT:
+            self.controller.set_move_to_point(**kwargs)
+        elif command == ActionType.ROTATE_TO_ANGLE:
+            self.controller.set_rotate_to_angle(**kwargs)
+        elif command == ActionType.ROTATE_HEAD_RELATIVE:
+            self.controller.set_head_relative_angle(**kwargs)
+        elif command == ActionType.POINT_HEAD_AT:
+            self.controller.set_point_head_at(**kwargs)
+        else:
+            raise ValueError(f"Unsupported command: {command}")
+
+    def step_command(self):
+        """Advance one simulation step using the currently active high-level controller command."""
+        action, _ = self.controller.compute_action(self.state)
+        return self.step(action)
 
     def _compute_motion_blocks(
         self,
@@ -106,10 +142,6 @@ class WheellyEnv(gym.Env):
         return filtered
 
     def _spawn_aruco_markers(self, options: dict | None = None) -> np.ndarray:
-        """
-        Generate or load ArUco markers in the arena: array of shape (N, 3) with [marker_id, mx, my].
-        If goal_marker_id is specified, one marker is placed directly at the goal coordinates.
-        """
         if options is not None and "aruco_markers" in options:
             return np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
 
@@ -144,10 +176,6 @@ class WheellyEnv(gym.Env):
         return np.array(marker_list, dtype=np.float32).reshape(-1, 3)
 
     def _compute_discovered_grid(self, x: float, y: float, theta: float) -> np.ndarray:
-        """
-        Combine the LiDAR-built egocentric occupancy patch (channel 0: 0=free, 0.5=unknown, 1=occupied)
-        with the goal Gaussian channel (channel 1).
-        """
         occ_patch = self.mapper.get_egocentric_patch(x, y, theta, patch_size=self.sensors.grid_size)
 
         c, s = np.cos(theta), np.sin(theta)
@@ -165,6 +193,7 @@ class WheellyEnv(gym.Env):
         super().reset(seed=seed)
         self.current_step = 0
         self.mapper.reset()
+        self.controller.reset()
 
         obs_list = []
         while len(obs_list) < self.num_obstacles:
@@ -211,7 +240,8 @@ class WheellyEnv(gym.Env):
             self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
         )
         block_flags = np.array([float(self.block_forward), float(self.block_backward)], dtype=np.float32)
-        telemetry = np.concatenate([base_telemetry, block_flags], axis=0)
+        action_status = self.controller.get_telemetry_vector()
+        telemetry = np.concatenate([base_telemetry, block_flags, action_status], axis=0)
 
         return {
             "grid": self._compute_discovered_grid(x, y, theta),
@@ -222,6 +252,28 @@ class WheellyEnv(gym.Env):
 
     def step(self, action):
         self.current_step += 1
+
+        # If direct low-level actions are passed without using step_command(), infer motion/head state
+        if self.controller.command_type == ActionType.HALT and np.any(np.abs(action) > 1e-3):
+            u_left, u_right, head_w = float(action[0]), float(action[1]), float(action[2])
+            net_drive = 0.5 * (u_left + u_right)
+            diff_drive = 0.5 * (u_right - u_left)
+            if abs(net_drive) > 0.05:
+                self.controller.body_motion_state = 1 if net_drive > 0.0 else -1
+                self.controller.body_action_done = False
+            elif abs(diff_drive) > 0.05:
+                self.controller.body_motion_state = 2
+                self.controller.body_action_done = False
+            else:
+                self.controller.body_motion_state = 0
+                self.controller.body_action_done = True
+
+            if abs(head_w) > 0.05:
+                self.controller.head_control_state = 1
+                self.controller.head_action_done = False
+            else:
+                self.controller.head_control_state = 0
+                self.controller.head_action_done = True
 
         # Apply active motion inhibit flags before stepping physics
         safe_action = self._apply_motion_blocks(action, self.block_forward, self.block_backward)
@@ -256,14 +308,12 @@ class WheellyEnv(gym.Env):
         else:
             self.state = next_state
 
-        # Compute sensor observations and safety blocks at the new pose
         lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         self.block_forward, self.block_backward = self._compute_motion_blocks(
             front_bumper, rear_bumper, lidar_obs
         )
 
-        # Update occupancy map fusing 25-degree LiDAR cones and motion inhibit / bumper signals
         self.mapper.update(
             x, y, theta, head_angle, lidar_obs,
             block_forward=self.block_forward,
@@ -296,6 +346,11 @@ class WheellyEnv(gym.Env):
             "rear_bumper": rear_bumper,
             "block_forward": self.block_forward,
             "block_backward": self.block_backward,
+            "command_type": self.controller.command_type.name,
+            "body_motion_state": self.controller.body_motion_state,
+            "body_action_done": self.controller.body_action_done,
+            "head_control_state": self.controller.head_control_state,
+            "head_action_done": self.controller.head_action_done,
             "aruco_detections": aruco_detections,
             "occupancy_map": self.mapper.get_probability_map(),
         }
@@ -310,7 +365,7 @@ class WheellyEnv(gym.Env):
             pygame.init()
             pygame.font.init()
             self.window = pygame.display.set_mode((px_size, px_size))
-            pygame.display.set_caption("Wheelly Simulator (25-deg Dual LiDAR + SLAM + ArUco + Safety Blocks)")
+            pygame.display.set_caption("Wheelly Simulator (25-deg Dual LiDAR + SLAM + ArUco + Action Telemetry)")
             self.clock = pygame.time.Clock()
             self.font = pygame.font.SysFont("monospace", 12, bold=True)
 
@@ -339,7 +394,6 @@ class WheellyEnv(gym.Env):
                     ),
                 )
 
-        # Ground-truth obstacle outlines
         for xmin, ymin, xmax, ymax in self.obstacles:
             rect = pygame.Rect(
                 int(xmin * scale), int(ymin * scale),
@@ -415,7 +469,7 @@ class WheellyEnv(gym.Env):
         rr = int(self.physics.robot_radius * scale)
         pygame.draw.circle(self.window, (41, 128, 185), (rx, ry), rr)
 
-        # Render safety motion inhibit arcs (red if bumper triggered, orange if LiDAR < 20 cm)
+        # Render safety motion inhibit arcs
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         bumper_rect = pygame.Rect(rx - rr - 3, ry - rr - 3, (rr + 3) * 2, (rr + 3) * 2)
         if self.block_forward:
@@ -436,6 +490,15 @@ class WheellyEnv(gym.Env):
             self.window, (241, 196, 15), (hrx, hry),
             (int((hx + 0.16 * np.cos(theta + head_angle)) * scale), int((hy + 0.16 * np.sin(theta + head_angle)) * scale)), 3,
         )
+
+        # HUD overlay showing active action states
+        hud_text = (
+            f"CMD:{self.controller.command_type.name} | "
+            f"BODY:{self.controller.body_motion_state} (done={int(self.controller.body_action_done)}) | "
+            f"HEAD:{self.controller.head_control_state} (done={int(self.controller.head_action_done)})"
+        )
+        hud_surf = self.font.render(hud_text, True, (30, 35, 45))
+        self.window.blit(hud_surf, (8, 8))
 
         pygame.display.flip()
         pygame.event.pump()
