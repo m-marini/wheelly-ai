@@ -1,0 +1,106 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+import numpy as np
+
+from wheelly_ai.env.env import WheellyEnv
+
+
+def test_continuous_action_step_does_not_require_discrete_controller():
+    env = WheellyEnv(num_obstacles=0, num_aruco_markers=1, max_steps=20)
+    env.reset(seed=7)
+
+    observation, reward, terminated, truncated, info = env.step(
+        np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    )
+
+    assert observation["lidar"].shape == (2, 3)
+    assert isinstance(reward, float)
+    assert terminated is False
+    assert truncated is False
+    assert info["inference_step"] == 1
+    env.close()
+
+
+def test_reaching_marker_relocates_it_without_ending_episode():
+    env = WheellyEnv(
+        num_obstacles=0,
+        num_aruco_markers=1,
+        goal_marker_id=10,
+        goal_reached_radius=0.25,
+        max_steps=20,
+    )
+    env.reset(
+        seed=11,
+        options={"aruco_markers": np.array([[10, 1.55, 1.55]], dtype=np.float32)},
+    )
+
+    _, reward, terminated, truncated, info = env.step(
+        np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    )
+
+    goal_marker = next(row for row in env.aruco_markers if int(row[0]) == 10)
+    old_goal = np.array([1.55, 1.55], dtype=np.float32)
+
+    assert np.linalg.norm(goal_marker[1:] - old_goal) > 0.25
+    assert np.array_equal(env.goal, goal_marker[1:])
+    assert reward > 0.0
+    assert info["goals_reached"] == 1
+    assert info["goal_reached"] is True
+    assert info["relocated_marker_position"] is not None
+    assert terminated is False
+    assert truncated is False
+    env.close()
+
+
+def test_continuous_action_shape_is_validated():
+    env = WheellyEnv(num_obstacles=0)
+    env.reset(seed=3)
+
+    try:
+        env.step(np.array([0.0, 0.0], dtype=np.float32))
+    except ValueError as error:
+        assert "shape (3,)" in str(error)
+    else:
+        raise AssertionError("Invalid continuous action was accepted")
+    finally:
+        env.close()
+
+
+def test_movement_and_head_commands_remain_independent():
+    env = WheellyEnv(num_obstacles=0)
+    env.reset(seed=5)
+
+    env.set_movement_command(
+        "move_to_point",
+        target_xy=np.array([8.0, 8.0], dtype=np.float32),
+    )
+    env.set_head_command(
+        "rotate_head_relative",
+        rel_angle=np.deg2rad(30.0),
+    )
+
+    assert env.controller.body_command_type.name == "MOVE_TO_POINT"
+    assert env.controller.head_command_type.name == "ROTATE_HEAD_RELATIVE"
+
+    env.controller.compute_action(env.state, dt=env.dt)
+    assert env.controller.body_action_done is False
+    assert env.controller.head_action_done is False
+    env.close()
