@@ -15,7 +15,9 @@ class WheellyEnv(gym.Env):
         world_size: float = 14.0,
         num_obstacles: int = 8,
         num_aruco_markers: int = 4,
-        goal_marker_id: int | None = None,
+        goal_marker_id: int | None = 10,
+        goal_reached_radius: float = 0.25,
+        relocate_goal_on_reach: bool = True,
         front_lidar_stop_dist: float = 0.20,  # 20 cm safety threshold for front LiDAR motion inhibit
         dt: float = 0.1,                      # low-level physics & safety loop step [s] (100 ms -> 10 Hz)
         telemetry_period: float = 0.5,        # telemetry transmission interval [s] (500 ms -> 2 Hz)
@@ -29,6 +31,8 @@ class WheellyEnv(gym.Env):
         self.num_obstacles = num_obstacles
         self.num_aruco_markers = num_aruco_markers
         self.goal_marker_id = goal_marker_id
+        self.goal_reached_radius = max(0.05, float(goal_reached_radius))
+        self.relocate_goal_on_reach = bool(relocate_goal_on_reach)
         self.front_lidar_stop_dist = front_lidar_stop_dist
         self.aruco_miss_threshold = max(1, int(aruco_miss_threshold))
 
@@ -137,6 +141,44 @@ class WheellyEnv(gym.Env):
         else:
             raise ValueError(f"Unsupported command: {command}")
 
+        self.command_received_this_cycle = True
+        self.watchdog_triggered = False
+
+    def set_movement_command(self, command: ActionType | str, **kwargs) -> None:
+        """Set only the body-movement command, preserving any active head command."""
+        if isinstance(command, str):
+            command = ActionType[command.upper()]
+
+        if command == ActionType.HALT:
+            self.controller.set_halt(centre_head=bool(kwargs.get("centre_head", False)))
+        elif command == ActionType.MOVE_TO_POINT:
+            self.controller.set_move_to_point(**kwargs)
+        elif command == ActionType.ROTATE_TO_ANGLE:
+            self.controller.set_rotate_to_angle(**kwargs)
+        else:
+            raise ValueError(f"Unsupported movement command: {command}")
+
+        self.command_received_this_cycle = True
+        self.watchdog_triggered = False
+
+    def set_head_command(self, command: ActionType | str, **kwargs) -> None:
+        """Set only the turret command, preserving any active body-movement command."""
+        if isinstance(command, str):
+            command = ActionType[command.upper()]
+
+        if command == ActionType.HALT:
+            self.controller.head_command_type = ActionType.HALT
+            self.controller.centre_head_on_halt = False
+            self.controller.head_control_state = 0
+            self.controller.head_action_done = True
+        elif command == ActionType.ROTATE_HEAD_RELATIVE:
+            self.controller.set_head_relative_angle(**kwargs)
+        elif command == ActionType.POINT_HEAD_AT:
+            self.controller.set_point_head_at(**kwargs)
+        else:
+            raise ValueError(f"Unsupported head command: {command}")
+
+        self.controller._sync_command_type()
         self.command_received_this_cycle = True
         self.watchdog_triggered = False
 
@@ -370,6 +412,48 @@ class WheellyEnv(gym.Env):
 
         return np.array(marker_list, dtype=np.float32).reshape(-1, 3)
 
+    def _relocate_goal_marker(self) -> np.ndarray:
+        """Move the configured goal marker to a valid, free position away from the robot."""
+        if self.goal_marker_id is None:
+            raise RuntimeError("A goal marker ID is required for marker relocation.")
+
+        goal_id = int(self.goal_marker_id)
+        goal_row = next(
+            (idx for idx, row in enumerate(self.aruco_markers) if int(row[0]) == goal_id),
+            None,
+        )
+        if goal_row is None:
+            raise RuntimeError(f"Goal marker #{goal_id} is not present in aruco_markers.")
+
+        while True:
+            candidate = self.np_random.uniform(
+                0.8,
+                self.world_size - 0.8,
+                size=2,
+            ).astype(np.float32)
+            if self.physics.check_collision(
+                float(candidate[0]),
+                float(candidate[1]),
+                self.obstacles,
+                self.world_size,
+            ):
+                continue
+            if np.hypot(candidate[0] - self.state[0], candidate[1] - self.state[1]) < 1.2:
+                continue
+            if any(
+                int(row[0]) != goal_id
+                and np.hypot(candidate[0] - row[1], candidate[1] - row[2]) < 1.2
+                for row in self.aruco_markers
+            ):
+                continue
+            break
+
+        self.aruco_markers[goal_row, 1:] = candidate
+        self.goal = candidate.copy()
+        self.detected_aruco_memory.pop(goal_id, None)
+        self.prev_dist = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
+        return candidate.copy()
+
     def _compute_discovered_grid(self, x: float, y: float, theta: float) -> np.ndarray:
         occ_patch = self.mapper.get_egocentric_patch(x, y, theta, patch_size=self.sensors.grid_size)
 
@@ -423,6 +507,15 @@ class WheellyEnv(gym.Env):
                     break
 
         self.aruco_markers = self._spawn_aruco_markers(options)
+        if self.goal_marker_id is not None:
+            goal_id = int(self.goal_marker_id)
+            goal_rows = self.aruco_markers[
+                np.asarray([int(row[0]) == goal_id for row in self.aruco_markers], dtype=bool)
+            ]
+            if len(goal_rows) > 0:
+                self.goal = goal_rows[0, 1:].astype(np.float32).copy()
+            else:
+                raise ValueError(f"Goal marker #{goal_id} is not present in aruco_markers.")
         self.prev_dist = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
 
         x, y, theta, _, _, head_angle = self.state
@@ -550,7 +643,17 @@ class WheellyEnv(gym.Env):
             active_use_controller = bool(use_controller or action is None)
 
         if not active_use_controller and action is not None:
-            u_left, u_right, head_w = float(action[0]), float(action[1]), float(action[2])
+            raw_action = np.asarray(action, dtype=np.float32)
+            if raw_action.shape != (3,) or not np.all(np.isfinite(raw_action)):
+                raise ValueError(
+                    f"Continuous action must be a finite float32 array with shape (3,), got {raw_action.shape}"
+                )
+            raw_action = np.clip(raw_action, -1.0, 1.0)
+            u_left, u_right, head_w = (
+                float(raw_action[0]),
+                float(raw_action[1]),
+                float(raw_action[2]),
+            )
             net_drive = 0.5 * (u_left + u_right)
             diff_drive = 0.5 * (u_right - u_left)
             if abs(net_drive) > 0.05:
@@ -574,6 +677,8 @@ class WheellyEnv(gym.Env):
         any_front_bumper = False
         any_rear_bumper = False
         goal_reached = False
+        goals_reached = 0
+        relocated_marker_position: tuple[float, float] | None = None
         lidar_obs = None
 
         for _ in range(self.inference_substeps):
@@ -591,9 +696,12 @@ class WheellyEnv(gym.Env):
                 break
 
             dist_now = float(np.hypot(self.goal[0] - self.state[0], self.goal[1] - self.state[1]))
-            if dist_now < (self.physics.robot_radius + 0.25):
+            if dist_now < (self.physics.robot_radius + self.goal_reached_radius):
                 goal_reached = True
-                break
+                goals_reached += 1
+                if self.relocate_goal_on_reach:
+                    candidate = self._relocate_goal_marker()
+                    relocated_marker_position = (float(candidate[0]), float(candidate[1]))
 
         x, y, theta, _, _, head_angle = self.state
         dist = float(np.hypot(self.goal[0] - x, self.goal[1] - y))
@@ -605,8 +713,9 @@ class WheellyEnv(gym.Env):
             reward -= 2.0
         if goal_reached:
             reward += 25.0
+            reward += float(goals_reached - 1) * 25.0
 
-        terminated = bool(goal_reached or self.quit_requested)
+        terminated = bool(self.quit_requested)
         truncated = bool(self.current_step >= self.max_steps)
         sim_time = round(self.physics_substep * self.dt, 6)
 
@@ -619,6 +728,10 @@ class WheellyEnv(gym.Env):
             "telemetry_updated": self.telemetry_updated,
             "telemetry_age_ms": round((sim_time - self.last_telemetry_time) * 1000.0, 1),
             "is_success": goal_reached,
+            "goal_reached": goal_reached,
+            "goals_reached": goals_reached,
+            "goal_reached_radius": self.goal_reached_radius,
+            "relocated_marker_position": relocated_marker_position,
             "front_bumper": any_front_bumper,
             "rear_bumper": any_rear_bumper,
             "block_forward": self.block_forward,

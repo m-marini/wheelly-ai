@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from wheelly_ai.env.env import WheellyEnv
 
-def run_simulation(seed: int = 42, max_steps: int = 120) -> None:
+def run_simulation(seed: int = 42, max_steps: int = 120000) -> None:
     env = WheellyEnv(
         world_size=14.0,
         num_obstacles=8,
