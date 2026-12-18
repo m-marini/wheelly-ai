@@ -1,10 +1,62 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import numpy as np
 
 
 class OccupancyMapper:
-    """
-    2D Log-Odds Occupancy Grid Mapper driven by the 2-ray offset turret LiDARs
-    (with 25-degree FOV cone clearance) and safety motion inhibit / bumper signals.
+    """2D log-odds occupancy grid SLAM mapper for the Wheelly robot.
+
+    Integrates range measurements from dual offset turret LiDARs (each modelling
+    a 25-degree conical field of view via sub-ray carving) together with
+    high-confidence perimeter contact updates from mechanical bumpers and
+    low-level motion-inhibit signals. Provides both a global probability map
+    and rotated egocentric local patches for policy inference.
+
+    Attributes:
+        world_size (float): Side length of the square 2D arena in metres.
+        resolution (float): Spatial width and height of each grid cell in metres
+            (default 0.20 m).
+        grid_dim (int): Number of cells along each axis of the square grid.
+        max_lidar_range (float): Maximum LiDAR sensing range in metres.
+        lidar_fov (float): Full angular beam width of each LiDAR cone in radians.
+        lidar_half_fov (float): Half angular beam width (`0.5 * lidar_fov`) in radians.
+        num_cone_rays (int): Number of discrete sub-rays fanned across `lidar_fov`
+            to carve free space.
+        cone_offsets (np.ndarray): Relative angular offsets in radians for the
+            sub-rays spanning `[-lidar_half_fov, lidar_half_fov]`.
+        robot_radius (float): Outer chassis radius in metres.
+        head_offset (np.ndarray): Turret pivot offset `(x_fwd, y_left)` in the
+            robot's local reference frame in metres.
+        lidar_radius (float): Radial mounting offset of each LiDAR emitter from
+            the turret pivot in metres.
+        ray_offsets (np.ndarray): Angular mounting offsets of the LiDAR emitters
+            relative to the turret axis in radians.
+        l_occ (float): Log-odds increment applied to cells struck by a LiDAR hit.
+        l_free (float): Log-odds decrement applied to cells traversed by a LiDAR cone.
+        l_contact (float): High-confidence log-odds increment applied upon bumper
+            contact or motion inhibit activation.
+        l_min (float): Lower clamping bound on cell log-odds (confident free space).
+        l_max (float): Upper clamping bound on cell log-odds (confident occupied space).
+        log_odds (np.ndarray): 2D `np.float32` grid of shape `(grid_dim, grid_dim)`
+            storing accumulated log-odds values (`0.0` corresponds to `p = 0.5`).
     """
 
     def __init__(
@@ -24,6 +76,27 @@ class OccupancyMapper:
         l_min: float = -4.0,               # log-odds clamping lower bound (confident free)
         l_max: float = 4.0,                # log-odds clamping upper bound (confident occupied)
     ):
+        """Initialises the 2D occupancy grid dimensions and log-odds inverse sensor model.
+
+        Args:
+            world_size: Side length of the square 2D arena in metres.
+            resolution: Grid cell edge length in metres.
+            max_lidar_range: Maximum range of the LiDAR sensors in metres.
+            lidar_fov: Angular beam width of each LiDAR cone in radians.
+            num_cone_rays: Number of sub-rays used to discretise each LiDAR cone.
+            robot_radius: Outer chassis radius in metres.
+            head_offset: Local `(x, y)` mounting offset of the turret pivot in metres.
+            lidar_radius: Radial distance of each LiDAR emitter from the turret pivot
+                in metres.
+            ray_offsets: Angular mounting offsets of the LiDAR sensors relative to
+                the turret optical axis in radians.
+            p_occ: Inverse sensor model probability assigned to a LiDAR hit cell.
+            p_free: Inverse sensor model probability assigned to free cells along a beam.
+            p_contact: Inverse sensor model probability assigned to tactile bumper or
+                safety-inhibit detections.
+            l_min: Minimum allowed log-odds value per cell.
+            l_max: Maximum allowed log-odds value per cell.
+        """
         self.world_size = world_size
         self.resolution = resolution
         self.grid_dim = int(np.ceil(world_size / resolution))
@@ -54,18 +127,37 @@ class OccupancyMapper:
         self.log_odds = np.zeros((self.grid_dim, self.grid_dim), dtype=np.float32)
 
     def reset(self) -> None:
-        """Reset the map to unknown state (p = 0.5 everywhere)."""
+        """Resets all grid cells to the unknown prior state (`log_odds = 0.0`, `p = 0.5`)."""
         self.log_odds.fill(0.0)
 
     def world_to_grid(self, x: float, y: float) -> tuple[int, int]:
-        """Convert world coordinates (metres) to grid indices (ix, iy)."""
+        """Converts global Cartesian coordinates in metres to discrete grid indices.
+
+        Args:
+            x: World X-coordinate in metres.
+            y: World Y-coordinate in metres.
+
+        Returns:
+            A tuple `(ix, iy)` of integer grid cell indices.
+        """
         ix = int(np.floor(x / self.resolution))
         iy = int(np.floor(y / self.resolution))
         return ix, iy
 
     @staticmethod
     def _bresenham(x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
-        """Bresenham's line algorithm returning grid cells from (x0, y0) to (x1, y1)."""
+        """Traces discrete grid cells along a straight line using Bresenham's algorithm.
+
+        Args:
+            x0: Starting cell X-index.
+            y0: Starting cell Y-index.
+            x1: Ending cell X-index.
+            y1: Ending cell Y-index.
+
+        Returns:
+            Ordered list of `(ix, iy)` cell coordinates from `(x0, y0)` to `(x1, y1)`
+            inclusive.
+        """
         cells = []
         dx = abs(x1 - x0)
         dy = abs(y1 - y0)
@@ -95,12 +187,20 @@ class OccupancyMapper:
         head_angle: float,
         lidar_obs: np.ndarray,
     ) -> None:
-        """
-        Update the occupancy grid from a single LiDAR observation step.
-        Because each LiDAR returns the minimum distance across its 25-degree FOV cone,
-        all cells inside the cone up to that distance are guaranteed free, whilst the
-        centre endpoint cell is marked occupied when a hit occurs (< max_range).
-        lidar_obs: shape (num_rays, 3) -> [dist_norm, sin(rel_angle), cos(rel_angle)]
+        """Updates the log-odds occupancy grid from a single LiDAR scan.
+
+        Because each conical LiDAR returns the minimum obstacle distance across its
+        25-degree field of view, all unique cells traversed by the sub-ray fan up
+        to that distance are carved as free space (`l_free`), whilst the central
+        endpoint cell is marked occupied (`l_occ`) if a hit occurred (`dist_norm < 0.995`).
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            lidar_obs: Array of shape `(num_rays, 3)` containing
+                `[dist_norm, sin(rel_angle), cos(rel_angle)]` for each sensor.
         """
         c, s = np.cos(theta), np.sin(theta)
         hx = x + float(self.head_offset[0]) * c - float(self.head_offset[1]) * s
@@ -159,11 +259,23 @@ class OccupancyMapper:
         rear_bumper: bool = False,
         arc_half_angle: float = float(np.deg2rad(45.0)),
     ) -> None:
-        """
-        Update the occupancy grid using safety motion inhibit and bumper contact signals:
-        - When front_bumper or block_forward is active, marks perimeter cells along the front arc
-          just outside robot_radius as occupied.
-        - When rear_bumper or block_backward is active, marks perimeter cells along the rear arc.
+        """Updates the occupancy grid using tactile bumper and safety motion-inhibit signals.
+
+        Marks perimeter grid cells immediately outside `robot_radius` along the
+        front arc (`theta +/- arc_half_angle`) when `front_bumper` or `block_forward`
+        is active, and along the rear arc (`theta + pi +/- arc_half_angle`) when
+        `rear_bumper` or `block_backward` is active.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            block_forward: True if forward motion is inhibited by safety checks.
+            block_backward: True if backward motion is inhibited by safety checks.
+            front_bumper: True if any front perimeter bumper switch is triggered.
+            rear_bumper: True if any rear perimeter bumper switch is triggered.
+            arc_half_angle: Half-angle span in radians of the perimeter arc marked
+                occupied upon contact (default 45.0 deg).
         """
         contact_dist = self.robot_radius + 0.5 * self.resolution
         arc_angles = np.linspace(-arc_half_angle, arc_half_angle, 5, dtype=np.float32)
@@ -202,7 +314,20 @@ class OccupancyMapper:
         front_bumper: bool = False,
         rear_bumper: bool = False,
     ) -> None:
-        """Unified update fusing both the 25-degree LiDAR cones and motion inhibit / bumper signals."""
+        """Performs a unified occupancy update fusing LiDAR cones and contact signals.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            lidar_obs: Array of shape `(num_rays, 3)` containing normalised LiDAR
+                distances and bearing sines/cosines.
+            block_forward: True if forward motion is currently inhibited.
+            block_backward: True if backward motion is currently inhibited.
+            front_bumper: True if any front mechanical bumper is depressed.
+            rear_bumper: True if any rear mechanical bumper is depressed.
+        """
         self.update_from_lidar(x, y, theta, head_angle, lidar_obs)
         if block_forward or block_backward or front_bumper or rear_bumper:
             self.update_from_motion_blocks(
@@ -214,15 +339,33 @@ class OccupancyMapper:
             )
 
     def get_probability_map(self) -> np.ndarray:
-        """Return occupancy probability map in [0, 1] (0 = free, 0.5 = unknown, 1 = occupied)."""
+        """Converts internal log-odds values into occupancy probabilities in `[0.0, 1.0]`.
+
+        Returns:
+            2D `np.float32` array of shape `(grid_dim, grid_dim)` where `0.0`
+            indicates free space, `0.5` indicates unknown space, and `1.0`
+            indicates occupied space.
+        """
         return (1.0 / (1.0 + np.exp(-self.log_odds))).astype(np.float32)
 
     def get_egocentric_patch(
         self, x: float, y: float, theta: float, patch_size: int = 69
     ) -> np.ndarray:
-        """
-        Extract a robot-aligned local occupancy patch of shape (patch_size, patch_size)
-        matching SensorSuite.compute_local_grid, using the discovered map instead of ground truth.
+        """Extracts a robot-aligned local occupancy patch from the discovered map.
+
+        Samples a square grid of shape `(patch_size, patch_size)` centred on `(x, y)`
+        and rotated by `theta` so that the robot's forward axis (`+X`) aligns with
+        the patch frame. Cells falling outside the arena bounds default to `1.0`
+        (occupied).
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            patch_size: Edge length of the square output patch in cells (default 69).
+
+        Returns:
+            2D `np.float32` occupancy probability patch of shape `(patch_size, patch_size)`.
         """
         prob_map = self.get_probability_map()
         half = (patch_size - 1) / 2.0

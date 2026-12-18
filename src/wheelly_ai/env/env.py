@@ -1,3 +1,23 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
@@ -8,6 +28,67 @@ from .controller import RobotActionController, ActionType
 
 
 class WheellyEnv(gym.Env):
+    """Multi-rate Gymnasium simulation environment for the Wheelly mobile robot.
+
+    Models a 2D indoor navigation and SLAM task with asynchronous, multi-rate
+    subsystems:
+    - Low-level physics, collision, and LiDAR safety inhibit loop at 10 Hz (`dt`).
+    - Telemetry packet broadcast at 2 Hz (`telemetry_period`).
+    - High-level policy inference and command watchdog at 1 Hz (`inference_period`).
+
+    Supports both episodic tasks (terminating upon reaching the target landmark)
+    and continuous non-episodic tasks (relocating the goal in-place upon arrival).
+
+    Attributes:
+        metadata (dict): Gymnasium rendering configuration (`render_modes`, `render_fps`).
+        world_size (float): Side length of the square 2D arena in metres.
+        num_obstacles (int): Number of static rectangular obstacles spawned in the arena.
+        num_aruco_markers (int): Total number of unique physical ArUco landmarks.
+        goal_marker_id (int | None): Specific ArUco ID designated as the navigation goal.
+        goal_reached_radius (float): Capture radius around the goal centre in metres.
+        relocate_goal_on_reach (bool): If True, relocates the goal in-place upon arrival
+            to enable continuous, non-episodic operation.
+        front_lidar_stop_dist (float): Minimum front LiDAR clearance in metres before
+            triggering forward motion inhibit.
+        aruco_miss_threshold (int): Consecutive missed frames when a landmark is expected
+            within the camera field of view before pruning it from memory.
+        dt (float): Low-level physics integration step size in seconds (default 0.1 s).
+        telemetry_period (float): Telemetry transmission interval in seconds (default 0.5 s).
+        inference_period (float): High-level policy step and watchdog timeout in seconds
+            (default 1.0 s).
+        telemetry_interval_substeps (int): Number of physics substeps per telemetry packet.
+        inference_substeps (int): Number of physics substeps per policy inference cycle.
+        max_steps (int): Maximum number of inference cycles before episode truncation.
+        render_mode (str | None): Active rendering mode (`'human'` or `None`).
+        physics (RobotPhysics): Rigid-body kinematics, dynamics, and bumper contact model.
+        sensors (SensorSuite): Simulated dual-LiDAR, mechanical bumpers, and ArUco camera.
+        mapper (OccupancyMapper): Egocentric 2D occupancy grid SLAM mapper.
+        controller (RobotActionController): Closed-loop motion and turret controller.
+        observation_space (spaces.Dict): Multi-modal observation space comprising `grid`,
+            `lidar`, `aruco`, `aruco_memory`, and `telemetry`.
+        action_space (spaces.Box): Continuous 3D action space `[u_left, u_right, head_w]`
+            normalised to `[-1.0, 1.0]`.
+        physics_substep (int): Cumulative count of executed 10 Hz physics substeps.
+        last_telemetry (np.ndarray): Latest 17-element telemetry vector.
+        last_telemetry_time (float): Simulation timestamp [s] of the last telemetry update.
+        telemetry_updated (bool): Flag indicating whether telemetry refreshed during the
+            current inference cycle.
+        detected_aruco_memory (dict[int, dict]): Persistent 1-to-1 spatial memory mapping
+            each unique marker ID to its filtered world coordinates, positional variance,
+            visibility counters, and timestamps.
+        cycle_aruco_detections (dict[int, float]): Markers observed during the current
+            1000 ms cycle mapped to their latest relative bearing [rad].
+        cycle_forgotten_markers (list[int]): Marker IDs pruned from `detected_aruco_memory`
+            during the current inference cycle.
+        command_received_this_cycle (bool): Flag tracking whether a high-level command
+            refreshed the watchdog within the current 1000 ms window.
+        watchdog_triggered (bool): True if the 1 Hz watchdog halted the robot and centred
+            the turret due to command timeout.
+        quit_requested (bool): Set to True when the user closes the Pygame window.
+        window (pygame.Surface | None): Active Pygame display surface, if initialised.
+        clock (pygame.time.Clock | None): Pygame frame-rate clock, if initialised.
+    """
+
     metadata = {"render_modes": ["human"], "render_fps": 30}
 
     def __init__(
@@ -26,6 +107,28 @@ class WheellyEnv(gym.Env):
         max_steps: int = 400,                 # maximum number of inference/decision cycles
         render_mode: str | None = None,
     ):
+        """Initialises the multi-rate Wheelly simulation environment and subsystems.
+
+        Args:
+            world_size: Side length of the square 2D arena in metres.
+            num_obstacles: Number of static obstacles spawned inside the arena.
+            num_aruco_markers: Total number of unique ArUco markers placed in the world.
+            goal_marker_id: Unique ID of the marker acting as the target goal, or `None`
+                for coordinate-only goals.
+            goal_reached_radius: Radial tolerance around the target centre in metres
+                (clamped to a minimum of 0.05 m).
+            relocate_goal_on_reach: If True, relocates the target goal upon capture rather
+                than terminating the episode (continuous RL mode).
+            front_lidar_stop_dist: Front LiDAR safety threshold in metres below which
+                forward velocity commands are inhibited.
+            dt: Physics and safety loop integration step in seconds (10 Hz).
+            telemetry_period: Interval between telemetry packet updates in seconds (2 Hz).
+            inference_period: Decision cycle duration and watchdog timeout in seconds (1 Hz).
+            aruco_miss_threshold: Number of consecutive negative frames inside the camera
+                FOV required to forget a previously memorised marker.
+            max_steps: Maximum inference cycles before truncating the episode.
+            render_mode: Optional Gymnasium render mode (`'human'` or `None`).
+        """
         super().__init__()
         self.world_size = world_size
         self.num_obstacles = num_obstacles
@@ -117,13 +220,25 @@ class WheellyEnv(gym.Env):
         self.clock = None
 
     def set_command(self, command: ActionType | str, **kwargs) -> None:
-        """
-        Configure a high-level robot command on the internal controller and refresh the 1000 ms watchdog:
-        - 'halt' / ActionType.HALT
-        - 'move_to_point' / ActionType.MOVE_TO_POINT (target_xy=(x, y), reverse=False)
-        - 'rotate_to_angle' / ActionType.ROTATE_TO_ANGLE (target_theta=rad)
-        - 'rotate_head_relative' / ActionType.ROTATE_HEAD_RELATIVE (rel_angle=rad)
-        - 'point_head_at' / ActionType.POINT_HEAD_AT (target_xy=(x, y), use_rear=False, assist_body_rotation=True)
+        """Configures a high-level command on the internal controller and refreshes the 1000 ms watchdog.
+
+        Supported commands and keyword arguments:
+            - `'halt'` / `ActionType.HALT`: `centre_head` (bool, default False).
+            - `'move_to_point'` / `ActionType.MOVE_TO_POINT`: `target_xy` (tuple[float, float]),
+              `reverse` (bool, default False).
+            - `'rotate_to_angle'` / `ActionType.ROTATE_TO_ANGLE`: `target_theta` (float, rad).
+            - `'rotate_head_relative'` / `ActionType.ROTATE_HEAD_RELATIVE`: `rel_angle` (float, rad).
+            - `'point_head_at'` / `ActionType.POINT_HEAD_AT`: `target_xy` (tuple[float, float]),
+              `use_rear` (bool, default False), `assist_body_rotation` (bool, default True).
+
+        Args:
+            command: High-level action identifier as an `ActionType` enum member or
+                case-insensitive string.
+            **kwargs: Command-specific parameters forwarded to `RobotActionController`.
+
+        Raises:
+            KeyError: If `command` is a string that does not match any `ActionType` member.
+            ValueError: If `command` is not a supported high-level action type.
         """
         if isinstance(command, str):
             command = ActionType[command.upper()]
@@ -145,7 +260,19 @@ class WheellyEnv(gym.Env):
         self.watchdog_triggered = False
 
     def set_movement_command(self, command: ActionType | str, **kwargs) -> None:
-        """Set only the body-movement command, preserving any active head command."""
+        """Sets only the chassis movement command, preserving any active turret command.
+
+        Refreshes the 1000 ms watchdog timer upon invocation.
+
+        Args:
+            command: Chassis motion identifier (`HALT`, `MOVE_TO_POINT`, or
+                `ROTATE_TO_ANGLE`) as an `ActionType` enum or string.
+            **kwargs: Movement-specific parameters forwarded to `RobotActionController`.
+
+        Raises:
+            KeyError: If `command` is an unrecognised string identifier.
+            ValueError: If `command` is a turret-only or unsupported action type.
+        """
         if isinstance(command, str):
             command = ActionType[command.upper()]
 
@@ -162,7 +289,20 @@ class WheellyEnv(gym.Env):
         self.watchdog_triggered = False
 
     def set_head_command(self, command: ActionType | str, **kwargs) -> None:
-        """Set only the turret command, preserving any active body-movement command."""
+        """Sets only the sensor turret command, preserving any active chassis movement command.
+
+        Synchronises the composite controller command type and refreshes the 1000 ms
+        watchdog timer.
+
+        Args:
+            command: Turret control identifier (`HALT`, `ROTATE_HEAD_RELATIVE`, or
+                `POINT_HEAD_AT`) as an `ActionType` enum or string.
+            **kwargs: Turret-specific parameters forwarded to `RobotActionController`.
+
+        Raises:
+            KeyError: If `command` is an unrecognised string identifier.
+            ValueError: If `command` is a chassis-only or unsupported action type.
+        """
         if isinstance(command, str):
             command = ActionType[command.upper()]
 
@@ -183,11 +323,16 @@ class WheellyEnv(gym.Env):
         self.watchdog_triggered = False
 
     def step_command(self):
-        """
-        Advance one 1000 ms inference cycle.
-        If set_command() was called before step_command(), executes that command for 1000 ms;
-        if no command was sent within the 1000 ms window, the watchdog halts the robot and
-        centres the turret forward (0.0 rad).
+        """Advances the environment by one 1000 ms inference cycle using the internal controller.
+
+        If a command was dispatched via `set_command()`, `set_movement_command()`, or
+        `set_head_command()` prior to calling this method, the controller executes it
+        across the 10 physics substeps. Otherwise, the 1 Hz safety watchdog halts the
+        robot and centres the turret forward (0.0 rad).
+
+        Returns:
+            tuple[dict, float, bool, bool, dict]: Standard Gymnasium step tuple
+            `(observation, reward, terminated, truncated, info)`.
         """
         return self.step(action=None, use_controller=True)
 
@@ -199,13 +344,24 @@ class WheellyEnv(gym.Env):
         head_angle: float,
         sim_time: float,
     ) -> list[tuple[int, float]]:
-        """
-        Update persistent 1-to-1 ArUco landmark memory using both positive detections
-        (inverse-variance Kalman weighting) and negative observations:
-        if a memorised marker's estimated (x, y) lies cleanly inside the camera's
-        active FOV cone (with a safety margin from FOV edges), within range, and has an
-        unobstructed line of sight, yet is NOT detected, increment `miss_count`.
-        Once `miss_count >= aruco_miss_threshold`, purge the marker from memory.
+        """Updates persistent 1-to-1 ArUco landmark memory using positive and negative observations.
+
+        For positive detections, fuses new bearing and range measurements into the
+        memorised landmark coordinates using inverse-variance Kalman weighting.
+        For negative observations, checks whether any unseen memorised marker lies
+        squarely within the active camera field of view (with angular and range
+        inner margins) and has an unobstructed line of sight; if so, increments
+        `miss_count` and prunes the landmark once `aruco_miss_threshold` is reached.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            sim_time: Current simulation timestamp in seconds.
+
+        Returns:
+            List of `(marker_id, rel_angle)` tuples detected in the current frame.
         """
         detections = self.sensors.detect_aruco(
             x, y, theta, head_angle, self.aruco_markers, self.obstacles
@@ -287,11 +443,19 @@ class WheellyEnv(gym.Env):
         return detections
 
     def get_aruco_memory_obs(self, sim_time: float) -> np.ndarray:
-        """
-        Encode the unique-ID ArUco landmark memory into a deterministic fixed-size float32 array
-        of shape (max_aruco_markers, 5) sorted by ascending unique marker ID:
-        [seen_ever (0/1), marker_id_norm, est_x_norm, est_y_norm, recency_norm]
-        where recency_norm = exp(-age / 10.0) in (0, 1] (1.0 = just seen).
+        """Encodes persistent ArUco landmark memory into a fixed-size observation tensor.
+
+        Produces a deterministic `np.float32` array of shape `(max_aruco_markers, 5)`
+        sorted by ascending unique marker ID. Unused slots remain zero-padded.
+        Each populated row encodes:
+            `[seen_ever (0/1), marker_id_norm, est_x_norm, est_y_norm, recency_norm]`
+        where `recency_norm = exp(-age / 10.0)` lies in `(0, 1]` (`1.0` = just observed).
+
+        Args:
+            sim_time: Current simulation timestamp in seconds used to compute landmark age.
+
+        Returns:
+            Normalised `np.float32` array of shape `(max_aruco_markers, 5)`.
         """
         mem_obs = np.zeros((self.sensors.max_aruco_markers, 5), dtype=np.float32)
         sorted_entries = sorted(
@@ -310,7 +474,16 @@ class WheellyEnv(gym.Env):
         return mem_obs
 
     def get_memorised_aruco_dict(self) -> dict[int, dict]:
-        """Return the 1-to-1 dictionary of unique memorised ArUco landmarks keyed by marker ID."""
+        """Returns a formatted snapshot of all currently memorised ArUco landmarks.
+
+        Provides human-readable diagnostic metrics (including positional standard
+        deviation in metres and observation age in seconds) keyed by ascending
+        unique marker ID.
+
+        Returns:
+            Dictionary mapping each memorised marker ID (`int`) to its rounded
+            state metadata (`dict`).
+        """
         sim_time = round(self.physics_substep * self.dt, 6)
         result: dict[int, dict] = {}
         for m_id in sorted(self.detected_aruco_memory.keys()):
@@ -335,6 +508,21 @@ class WheellyEnv(gym.Env):
         rear_bumper: bool,
         lidar_obs: np.ndarray,
     ) -> tuple[bool, bool]:
+        """Evaluates low-level safety motion-inhibit flags from bumper and LiDAR readings.
+
+        Forward motion is inhibited if either a front mechanical bumper is depressed
+        or the front LiDAR range falls below `front_lidar_stop_dist`. Backward motion
+        is inhibited if any rear mechanical bumper is depressed.
+
+        Args:
+            front_bumper: True if any front perimeter bumper switch is triggered.
+            rear_bumper: True if any rear perimeter bumper switch is triggered.
+            lidar_obs: Normalised LiDAR observation array where `lidar_obs[0, 0]`
+                represents the normalised front range reading in `[0.0, 1.0]`.
+
+        Returns:
+            A tuple `(block_forward, block_backward)` of boolean inhibit flags.
+        """
         front_lidar_dist = float(lidar_obs[0, 0]) * self.sensors.max_lidar_range
         front_lidar_blocked = front_lidar_dist < self.front_lidar_stop_dist
 
@@ -348,6 +536,21 @@ class WheellyEnv(gym.Env):
         block_forward: bool,
         block_backward: bool,
     ) -> np.ndarray:
+        """Filters normalised wheel commands to enforce safety motion inhibits.
+
+        Decomposes differential-drive wheel efforts into net linear drive and
+        differential steering components, zeroes out prohibited linear translation
+        while preserving in-place turning capability, and reconstructs clamped wheel
+        commands.
+
+        Args:
+            action: Raw 3-element control vector `[u_left, u_right, head_w]`.
+            block_forward: If True, clamps positive net linear drive to zero.
+            block_backward: If True, clamps negative net linear drive to zero.
+
+        Returns:
+            Safety-filtered `np.float32` action vector `[u_left, u_right, head_w]`.
+        """
         filtered = np.asarray(action, dtype=np.float32).copy()
         u_left, u_right = float(filtered[0]), float(filtered[1])
         net_drive = 0.5 * (u_left + u_right)
@@ -363,9 +566,27 @@ class WheellyEnv(gym.Env):
         return filtered
 
     def _spawn_aruco_markers(self, options: dict | None = None) -> np.ndarray:
-        """
-        Generate or validate ArUco markers in the arena: array of shape (N, 3) with [marker_id, mx, my].
-        Enforces strictly unique marker IDs across the entire map (at most one marker per ID).
+        """Generates or validates unique-ID ArUco landmarks in the arena.
+
+        Enforces a strict 1-to-1 correspondence between physical markers and
+        unique marker IDs across the entire map. If `options` provides custom
+        marker coordinates, validates uniqueness; otherwise, samples collision-free
+        positions maintaining minimum clearance from walls, obstacles, the initial
+        robot pose, and neighbouring landmarks.
+
+        Args:
+            options: Optional reset dictionary that may contain a pre-defined
+                `'aruco_markers'` array of shape `(N, 3)` formatted as
+                `[marker_id, mx, my]`.
+
+        Returns:
+            Array of shape `(N, 3)` and dtype `np.float32` containing
+            `[marker_id, mx, my]` for each spawned landmark.
+
+        Raises:
+            ValueError: If duplicate marker IDs are supplied, if `num_aruco_markers`
+                exceeds `sensors.max_aruco_id`, or if `goal_marker_id` lies outside
+                `[1, sensors.max_aruco_id]`.
         """
         if options is not None and "aruco_markers" in options:
             raw_markers = np.asarray(options["aruco_markers"], dtype=np.float32).reshape(-1, 3)
@@ -413,7 +634,21 @@ class WheellyEnv(gym.Env):
         return np.array(marker_list, dtype=np.float32).reshape(-1, 3)
 
     def _relocate_goal_marker(self) -> np.ndarray:
-        """Move the configured goal marker to a valid, free position away from the robot."""
+        """Relocates the configured goal ArUco marker to a valid, unobstructed position.
+
+        Samples candidate coordinates across the arena until a point is found that
+        avoids obstacle collisions, maintains at least 1.2 m clearance from the robot's
+        current position, and stays at least 1.2 m away from all other ArUco landmarks.
+        Updates `aruco_markers`, `goal`, `prev_dist`, and purges the stale landmark
+        entry from `detected_aruco_memory`.
+
+        Returns:
+            Copy of the newly sampled 2D goal coordinates `[x, y]` (`np.float32`).
+
+        Raises:
+            RuntimeError: If `goal_marker_id` is None or cannot be located in
+                `self.aruco_markers`.
+        """
         if self.goal_marker_id is None:
             raise RuntimeError("A goal marker ID is required for marker relocation.")
 
@@ -455,6 +690,20 @@ class WheellyEnv(gym.Env):
         return candidate.copy()
 
     def _compute_discovered_grid(self, x: float, y: float, theta: float) -> np.ndarray:
+        """Constructs the 2-channel egocentric SLAM occupancy and goal guidance tensor.
+
+        Channel 0 contains the rotated egocentric occupancy probability patch extracted
+        from `OccupancyMapper`. Channel 1 encodes an isotropic 2D Gaussian heatmap
+        (sigma = 0.5 m) centred on the current target goal in world space.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+
+        Returns:
+            Array of shape `(2, grid_size, grid_size)` and dtype `np.float32`.
+        """
         occ_patch = self.mapper.get_egocentric_patch(x, y, theta, patch_size=self.sensors.grid_size)
 
         c, s = np.cos(theta), np.sin(theta)
@@ -469,7 +718,15 @@ class WheellyEnv(gym.Env):
         return np.stack([occ_patch, goal_channel.astype(np.float32)], axis=0)
 
     def _sample_fresh_telemetry(self) -> np.ndarray:
-        """Sample a fresh 17-element telemetry packet at the current robot state."""
+        """Samples a fresh 17-element telemetry packet at the current simulation state.
+
+        Concatenates core kinematic/sensor telemetry from `SensorSuite`, low-level
+        motion-inhibit flags (`block_forward`, `block_backward`), and closed-loop
+        action execution flags from `RobotActionController`.
+
+        Returns:
+            Normalised 1D `np.float32` telemetry array of shape `(17,)`.
+        """
         base_telemetry = self.sensors.compute_telemetry(
             self.state, self.goal, self.obstacles,
             self.physics.max_v, self.physics.max_w, self.physics.max_head_angle, self.world_size
@@ -479,6 +736,24 @@ class WheellyEnv(gym.Env):
         return np.concatenate([base_telemetry, block_flags, action_status], axis=0).astype(np.float32)
 
     def reset(self, seed: int | None = None, options: dict | None = None):
+        """Resets the environment state, arena layout, and multi-rate subsystems.
+
+        Spawns rectangular obstacles, initialises the robot pose at `(1.5, 1.5)` with
+        a random heading, places unique-ID ArUco landmarks, synchronises the target goal
+        with `goal_marker_id` (if configured), executes an initial sensor/SLAM sweep,
+        and broadcasts the `t = 0.0 s` telemetry packet.
+
+        Args:
+            seed: Optional random seed passed to `gym.Env.reset`.
+            options: Optional configuration dictionary (e.g., `'aruco_markers'` override).
+
+        Returns:
+            A tuple `(observation, info)` containing the initial multi-modal observation
+            dictionary and an empty diagnostic dictionary.
+
+        Raises:
+            ValueError: If `goal_marker_id` is specified but missing from spawned markers.
+        """
         super().reset(seed=seed)
         self.current_step = 0
         self.physics_substep = 0
@@ -542,6 +817,19 @@ class WheellyEnv(gym.Env):
         return self._get_obs(lidar_obs=init_lidar), {}
 
     def _get_obs(self, lidar_obs: np.ndarray | None = None):
+        """Assembles the multi-modal observation dictionary for the policy network.
+
+        Combines the current 10 Hz SLAM grid, LiDAR scan, and ArUco detections with
+        the persistent ArUco memory tensor and the latest 2 Hz telemetry packet.
+
+        Args:
+            lidar_obs: Optional pre-computed LiDAR reading from the latest substep.
+                If None, queries `SensorSuite.compute_lidar` directly.
+
+        Returns:
+            Dictionary matching `self.observation_space` keys (`grid`, `lidar`,
+            `aruco`, `aruco_memory`, `telemetry`).
+        """
         x, y, theta, _, _, head_angle = self.state
         sim_time = round(self.physics_substep * self.dt, 6)
         if lidar_obs is None:
@@ -556,7 +844,21 @@ class WheellyEnv(gym.Env):
         }
 
     def _step_physics_once(self, raw_action: np.ndarray) -> tuple[bool, bool, bool, np.ndarray]:
-        """Execute a single 100 ms low-level physics, safety block, telemetry (500 ms), ArUco memory, and SLAM substep."""
+        """Executes a single 100 ms (10 Hz) low-level physics, safety, SLAM, and sensor substep.
+
+        Applies motion-inhibit filtering, integrates rigid-body dynamics while preventing
+        residual linear momentum from penetrating blocked directions, resolves chassis
+        collisions, updates LiDAR and mechanical bumper safety flags, refreshes the
+        occupancy grid and ArUco landmark memory, and broadcasts a telemetry packet
+        every 500 ms (2 Hz).
+
+        Args:
+            raw_action: Unfiltered 3-element control vector `[u_left, u_right, head_w]`.
+
+        Returns:
+            A 4-tuple `(collision, front_bumper, rear_bumper, lidar_obs)` reflecting
+            post-step contact states and the latest LiDAR scan.
+        """
         self.physics_substep += 1
         sim_time = round(self.physics_substep * self.dt, 6)
 
@@ -619,12 +921,31 @@ class WheellyEnv(gym.Env):
         return collision, front_bumper, rear_bumper, lidar_obs
 
     def step(self, action: np.ndarray | None = None, use_controller: bool = False):
-        """
-        Advance one 1000 ms inference cycle (10 physics substeps of 100 ms each).
+        """Advances the simulation by one 1000 ms inference cycle (10 physics substeps).
+
         Watchdog behaviour:
-        - If neither a raw `action` nor a `set_command()` call was received for this 1000 ms cycle,
-          the robot automatically triggers `HALT` and centres the turret to 0.0 rad (front).
-        - If the user closes the Pygame window, `quit_requested` is set and the episode terminates cleanly.
+            If neither a raw `action` nor a `set_command()` call was received during
+            this 1000 ms cycle, the robot automatically triggers `HALT` and centres
+            the turret to 0.0 rad (front).
+
+        Continuous task behaviour:
+            Whenever the robot enters `robot_radius + goal_reached_radius` of the target,
+            a +25.0 reward bonus is awarded. If `relocate_goal_on_reach` is enabled, the
+            goal marker is relocated in-place without terminating the episode, allowing
+            multiple goal captures within a single inference cycle.
+
+        Args:
+            action: Optional continuous action array `[u_left, u_right, head_w]` of
+                shape `(3,)` with finite values clipped to `[-1.0, 1.0]`.
+            use_controller: If True, delegates low-level control to
+                `RobotActionController` instead of applying `action` directly.
+
+        Returns:
+            A standard Gymnasium 5-tuple `(observation, reward, terminated, truncated, info)`.
+
+        Raises:
+            ValueError: If a continuous `action` is provided without shape `(3,)` or
+                contains non-finite values (`NaN` or `inf`).
         """
         self.current_step += 1
         self.cycle_aruco_detections.clear()
@@ -749,6 +1070,19 @@ class WheellyEnv(gym.Env):
         return self._get_obs(lidar_obs=lidar_obs), reward, terminated, truncated, info
 
     def render(self):
+        """Renders the live 2D simulation view, sensor cones, SLAM map, and HUD via Pygame.
+
+        Draws an 840x600 px window split into:
+        - Left 600x600 px global arena: occupancy grid shading, rectangular obstacles,
+          target goal circle, 60-degree ArUco camera field-of-view cone, unique ArUco
+          markers (colour-coded by visibility/memory state), dual 25-degree LiDAR cones,
+          robot chassis with safety motion-inhibit arcs, actuated turret, and top HUD.
+        - Right 240x600 px diagnostic panel: rotated egocentric occupancy grid patch
+          aligned with the robot's forward heading.
+
+        Handles `pygame.QUIT` events cleanly by setting `self.quit_requested = True`
+        and tearing down the display window.
+        """
         import pygame
         px_size = 600
         panel_w = 240
@@ -950,9 +1284,20 @@ class WheellyEnv(gym.Env):
         self.clock.tick(self.metadata["render_fps"])
 
     def _render_egocentric_patch(self, patch: np.ndarray, display_size: int = 200) -> "pygame.Surface":
-        """
-        Converte la patch egocentrica [H, W] (0=libero, 0.5=sconosciuto, 1=occupato)
-        in una Surface Pygame ridimensionata.
+        """Converts an egocentric occupancy patch into a scaled Pygame surface.
+
+        Maps occupancy probabilities (`0.0` = free, `0.5` = unknown, `1.0` = occupied)
+        onto an inverted greyscale RGB surface, scales it using nearest-neighbour
+        interpolation to preserve crisp cell edges, and overlays a centred robot
+        marker with a forward (`+X`) heading indicator.
+
+        Args:
+            patch: 2D occupancy grid array of shape `(H, W)` with values in `[0.0, 1.0]`.
+            display_size: Target square pixel dimension of the returned surface
+                (default 200 px).
+
+        Returns:
+            Scaled `pygame.Surface` depicting the local egocentric occupancy patch.
         """
         import pygame
 
@@ -978,7 +1323,8 @@ class WheellyEnv(gym.Env):
         return surf
         
     def close(self):
-        if self.window is not None:
+       """Closes the active Pygame display window and releases rendering resources."""
+       if self.window is not None:
             import pygame
             pygame.quit()
             self.window = None

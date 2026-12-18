@@ -1,7 +1,29 @@
-"""
-Standalone simulation runner for WheellyEnv.
-Designed to run from `/home/marco/git/wheelly-ai/tests/run_sim.py`
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Standalone simulation runner for `WheellyEnv`.
+
+Designed to execute from `/home/marco/git/wheelly-ai/tests/run_sim.py`
 with the simulation package located in `/home/marco/git/wheelly-ai/wheely_ai/env/`.
+Demonstrates a heuristic 1 Hz inference policy combining ArUco landmark
+memory navigation, obstacle-clearance reversing, and periodic turret scanning.
 """
 
 import sys
@@ -15,7 +37,28 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from wheelly_ai.env.env import WheellyEnv
 
-def run_simulation(seed: int = 42, max_steps: int = 120000) -> None:
+def run_simulation(seed: int = 1234, max_steps: int = 120000) -> None:
+    """Runs an interactive closed-loop simulation of `WheellyEnv` with live Pygame rendering.
+
+    Instantiates the multi-rate simulation environment and executes a rule-based
+    1 Hz decision loop:
+        1. Navigates towards the estimated world coordinates of goal marker `#10`
+           once memorised in `detected_aruco_memory`.
+        2. Reverses by 0.6 m along the current heading if forward motion is
+           inhibited by front bumpers or front LiDAR proximity.
+        3. Sweeps the sensor turret across `[-55, 0, +55]` degrees every third
+           inference cycle to actively search for landmarks.
+        4. Advances directly towards the target coordinates otherwise.
+
+    Logs pruned ArUco markers, periodic telemetry diagnostics, and termination
+    causes to stdout, cleanly releasing Pygame resources on exit.
+
+    Args:
+        seed: Random seed passed to `WheellyEnv.reset` for deterministic arena
+            and landmark generation (default 42).
+        max_steps: Maximum number of 1000 ms inference cycles before truncation
+            (default 120000).
+    """
     env = WheellyEnv(
         world_size=14.0,
         num_obstacles=8,

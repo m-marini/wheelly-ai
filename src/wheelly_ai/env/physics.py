@@ -1,7 +1,63 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import numpy as np
 
 
 class RobotPhysics:
+    """2D rigid-body kinematics, dynamics, and bumper collision model for Wheelly.
+
+    Models a circular differential-drive mobile robot equipped with an actuated
+    sensor turret (head) and six perimeter mechanical contact bumpers (three
+    front, three rear).
+
+    Attributes:
+        robot_radius (float): Outer chassis radius in metres (default 0.18 m).
+        wheel_track (float): Distance between left and right drive wheels in
+            metres (default 0.136 m).
+        mass (float): Total robot mass in kilograms (default 0.785 kg).
+        moment_of_inertia (float): Rotational inertia around the vertical axis
+            in kg*m^2.
+        max_wheel_force (float): Peak linear thrust per drive motor in Newtons.
+        max_v (float): Terminal linear velocity in m/s under full thrust.
+        max_w (float): Terminal angular velocity in rad/s under full differential
+            thrust.
+        max_head_w (float): Maximum angular speed of the sensor turret in rad/s.
+        max_head_angle (float): Mechanical travel limit of the turret in radians
+            (symmetric +/- bounds).
+        head_offset (np.ndarray): Turret pivot offset `(x_fwd, y_left)` in the
+            robot's local reference frame in metres.
+        bumper_margin (float): Radial contact protrusion tolerance in metres.
+        bumper_deadzone (float): Angular dead zone between adjacent bumper
+            segments in radians.
+        linear_damping (float): Viscous linear drag coefficient calibrated to
+            `max_v`.
+        angular_damping (float): Viscous rotational drag coefficient calibrated
+            to `max_w`.
+        front_bumper_centers (np.ndarray): Local angular centres (in radians)
+            of the three front bumper segments.
+        rear_bumper_centers (np.ndarray): Local angular centres (in radians)
+            of the three rear bumper segments.
+        bumper_half_arc (float): Effective half-angle span of each bumper
+            segment in radians.
+    """
     def __init__(
         self,
         robot_radius: float = 0.18,         # 36 cm diameter
@@ -17,6 +73,28 @@ class RobotPhysics:
         bumper_margin: float = 0.005,                   # 5 mm contact protrusion/tolerance
         bumper_deadzone: float = float(np.deg2rad(3)),  # 3 deg dead zone between adjacent bumpers
     ):
+        """Initialises the physical parameters and viscous damping coefficients.
+
+        Args:
+            robot_radius: Chassis outer radius in metres.
+            wheel_track: Distance separating the left and right wheel contact
+                patches in metres.
+            mass: Total robot mass in kilograms.
+            moment_of_inertia: Moment of inertia about the centre of mass in
+                kg*m^2.
+            max_wheel_force: Maximum tangential force exerted by a single wheel
+                in Newtons.
+            max_v: Maximum steady-state forward/reverse speed in m/s.
+            max_w: Maximum steady-state yaw rate in rad/s.
+            max_head_w: Maximum turret pan angular velocity in rad/s.
+            max_head_angle: Symmetric turret mechanical end-stop angle in radians.
+            head_offset: Local `(x, y)` mounting offset of the sensor head in
+                metres.
+            bumper_margin: Radial protrusion distance of the mechanical bumpers
+                beyond `robot_radius` in metres.
+            bumper_deadzone: Angular gap separating neighbouring bumper switches
+                in radians.
+        """
         self.robot_radius = robot_radius
         self.wheel_track = wheel_track
         self.mass = mass
@@ -41,16 +119,43 @@ class RobotPhysics:
         self.bumper_half_arc = (np.pi / 6.0) - self.bumper_deadzone
 
     def get_head_world_pos(self, x: float, y: float, theta: float) -> tuple[float, float]:
-        """Compute the head coordinates (hx, hy) in the global reference frame."""
+        """Computes the sensor turret coordinates `(hx, hy)` in the world frame.
+
+        Applies a 2D rigid-body transformation from the robot's local reference
+        frame to global arena coordinates.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot heading angle in radians.
+
+        Returns:
+            A tuple `(hx, hy)` containing the global coordinates of the turret
+            pivot in metres.
+        """
         c, s = np.cos(theta), np.sin(theta)
         hx = x + self.head_offset[0] * c - self.head_offset[1] * s
         hy = y + self.head_offset[0] * s + self.head_offset[1] * c
         return float(hx), float(hy)
 
     def step(self, state: np.ndarray, action: np.ndarray, dt: float = 0.1) -> np.ndarray:
-        """
-        state: [x, y, theta, v, w, head_angle]
-        action: [left_motor_force_norm, right_motor_force_norm, head_w_norm] in [-1, 1]
+        """Advances the robot's rigid-body state by one integration time step.
+
+        Evaluates linear and rotational accelerations from normalised wheel
+        thrusts, applies viscous damping, clamps velocities to physical limits,
+        and integrates pose using second-order midpoint (trapezoidal) kinematics.
+
+        Args:
+            state: Current 6-element state vector
+                `[x, y, theta, v, w, head_angle]`.
+            action: Normalised 3-element control vector
+                `[left_motor_force_norm, right_motor_force_norm, head_w_norm]`
+                clamped to `[-1.0, 1.0]`.
+            dt: Integration step size in seconds (default 0.1 s).
+
+        Returns:
+            Updated 6-element `np.float32` state array
+            `[new_x, new_y, new_theta, new_v, new_w, new_head_angle]`.
         """
         x, y, theta, curr_v, curr_w, head_angle = state
 
@@ -83,6 +188,21 @@ class RobotPhysics:
         return np.array([new_x, new_y, new_theta, new_v, new_w, new_head_angle], dtype=np.float32)
 
     def check_collision(self, x: float, y: float, obstacles: np.ndarray, world_size: float) -> bool:
+        """Checks whether the robot chassis overlaps arena walls or obstacles.
+
+        Performs exact circle-vs-AABB (axis-aligned bounding box) intersection
+        tests against all rectangular obstacles and arena boundaries.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding
+                boxes formatted as `[x_min, y_min, x_max, y_max]`.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            True if a physical chassis collision occurs, False otherwise.
+        """
         r = self.robot_radius
         if x - r < 0.0 or x + r > world_size or y - r < 0.0 or y + r > world_size:
             return True
@@ -96,9 +216,25 @@ class RobotPhysics:
     def get_bumpers(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
     ) -> tuple[bool, bool]:
-        """
-        Simulate 6 mechanical bumpers (3 front, 3 rear) around the perimeter.
-        Return the two aggregated signals (front_signal, rear_signal) as booleans.
+        """Simulates six perimeter mechanical bumpers (three front, three rear).
+
+        Computes contact angles against arena boundaries and rectangular
+        obstacles within `robot_radius + bumper_margin`, transforms those angles
+        into the robot's local reference frame, and evaluates logical-OR
+        activation for the front and rear bumper banks while respecting
+        inter-bumper dead zones.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot heading angle in radians.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding
+                boxes formatted as `[x_min, y_min, x_max, y_max]`.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            A tuple `(front_hit, rear_hit)` indicating whether any front or
+            rear bumper switch is depressed.
         """
         r_eff = self.robot_radius + self.bumper_margin
         contact_angles = []

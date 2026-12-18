@@ -1,9 +1,30 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from enum import Enum
 import numpy as np
 from .physics import RobotPhysics
 
-
 class ActionType(Enum):
+    """Enumeration of high-level symbolic motion and turret commands."""
+
     HALT = 0
     MOVE_TO_POINT = 1
     ROTATE_TO_ANGLE = 2
@@ -12,16 +33,62 @@ class ActionType(Enum):
 
 
 def _wrap_angle(angle: float) -> float:
-    """Wrap angle in radians to [-pi, pi)."""
+    """Wraps an angle in radians to the half-open interval `[-pi, pi)`.
+
+    Args:
+        angle: Input angle in radians.
+
+    Returns:
+        Normalised angle in `[-pi, pi)` as a Python float.
+    """
     return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
 
 
 class RobotActionController:
-    """
-    High-level motion controller translating symbolic robot commands into
-    low-level motor force commands [u_left, u_right, head_w_norm] in [-1, 1],
-    accounting for robot inertia, wheel track, and offset turret geometry.
-    Tracks independent body motion state and turret control state for telemetry.
+    """Closed-loop motion controller for the Wheelly differential-drive robot.
+
+    Translates symbolic high-level chassis and sensor-turret commands into
+    normalised low-level motor thrust and turret angular-velocity commands
+    `[u_left, u_right, head_w_norm]` in `[-1.0, 1.0]`. Accounts for chassis
+    inertia, wheel track geometry, offset turret kinematics, and mechanical
+    travel limits whilst maintaining independent telemetry status flags.
+
+    Attributes:
+        physics (RobotPhysics): Reference physical model defining velocity,
+            wheel track, and turret mechanical limits.
+        pos_tolerance (float): Euclidean distance threshold in metres for
+            waypoint arrival (default 0.05 m).
+        angle_tolerance (float): Heading error threshold in radians for chassis
+            rotation completion (default 2.0 deg).
+        head_tolerance (float): Turret angle error threshold in radians for
+            servo alignment completion (default 1.5 deg).
+        vel_tolerance (float): Linear speed threshold in m/s below which the
+            chassis is considered stationary (default 0.015 m/s).
+        w_tolerance (float): Angular speed threshold in rad/s below which
+            chassis yaw rate is considered stationary (default 2.0 deg/s).
+        command_type (ActionType): Primary active command exposed for HUD and
+            telemetry reporting.
+        body_command_type (ActionType): Active chassis movement command.
+        head_command_type (ActionType): Active sensor turret command.
+        target_point (np.ndarray | None): World `(x, y)` waypoint in metres for
+            `MOVE_TO_POINT`.
+        target_head_point (np.ndarray | None): World `(x, y)` target in metres
+            for `POINT_HEAD_AT`.
+        target_angle (float): Target heading or relative turret angle in radians.
+        reverse (bool): If True, executes `MOVE_TO_POINT` in reverse gear.
+        use_rear_head (bool): If True, aligns the rear sensor of the turret with
+            `target_head_point` instead of the front optical axis.
+        assist_body_rotation (bool): If True, rotates the chassis to bring
+            targets exceeding the turret's +/- 65 deg limits within reach.
+        centre_head_on_halt (bool): If True, returns the turret to 0.0 rad
+            during a `HALT` command (e.g. on watchdog timeout).
+        body_motion_state (int): Chassis motion telemetry code (`0` = HALT/IDLE,
+            `1` = MOVING_FORWARD, `-1` = MOVING_BACKWARD, `2` = ROTATING).
+        body_action_done (bool): True when the active chassis target is reached
+            or stopped.
+        head_control_state (int): Turret control telemetry code (`0` = IDLE/HOLD,
+            `1` = ROTATING_RELATIVE, `2` = POINTING_FRONT, `3` = POINTING_REAR).
+        head_action_done (bool): True when the active turret target is reached.
     """
 
     def __init__(
@@ -33,6 +100,16 @@ class RobotActionController:
         vel_tolerance: float = 0.015,                       # 1.5 cm/s stop threshold
         w_tolerance: float = float(np.deg2rad(2.0)),        # 2 deg/s angular stop threshold
     ):
+        """Initialises the closed-loop controller and resets telemetry flags.
+
+        Args:
+            physics: `RobotPhysics` instance providing kinematic and dynamic bounds.
+            pos_tolerance: Arrival radius in metres around `target_point`.
+            angle_tolerance: Angular tolerance in radians for chassis heading targets.
+            head_tolerance: Angular tolerance in radians for turret angle targets.
+            vel_tolerance: Residual linear velocity threshold in m/s for full stop.
+            w_tolerance: Residual angular velocity threshold in rad/s for full stop.
+        """
         self.physics = physics
         self.pos_tolerance = pos_tolerance
         self.angle_tolerance = angle_tolerance
@@ -63,13 +140,15 @@ class RobotActionController:
         self.head_action_done: bool = True
 
     def reset(self) -> None:
-        """Reset controller to HALT state."""
+        """Resets the controller to the default `HALT` state without centring the turret."""
         self.set_halt(centre_head=False)
 
     def set_halt(self, centre_head: bool = False) -> None:
-        """
-        Command the robot chassis to brake and come to a full stop.
-        If centre_head is True (e.g. watchdog timeout), also return the turret to 0.0 rad (front).
+        """Commands the robot chassis to brake and come to a complete standstill.
+
+        Args:
+            centre_head: If True (such as during a watchdog timeout), also
+                commands the turret servo to return to `0.0 rad` (forward).
         """
         self.body_command_type = ActionType.HALT
         self.head_command_type = ActionType.ROTATE_HEAD_RELATIVE if centre_head else ActionType.HALT
@@ -85,7 +164,13 @@ class RobotActionController:
             self.head_action_done = True
 
     def set_move_to_point(self, target_xy: tuple[float, float] | np.ndarray, reverse: bool = False) -> None:
-        """Command the robot to drive forward (reverse=False) or backward (reverse=True) to target_xy."""
+        """Commands the chassis to drive to a global 2D waypoint.
+
+        Args:
+            target_xy: Target world coordinates `(x, y)` in metres.
+            reverse: If True, drives backwards towards `target_xy` instead of
+                forwards.
+        """
         self.body_command_type = ActionType.MOVE_TO_POINT
         self.command_type = ActionType.MOVE_TO_POINT
         self.centre_head_on_halt = False
@@ -96,7 +181,11 @@ class RobotActionController:
         self._sync_command_type()
 
     def set_rotate_to_angle(self, target_theta: float) -> None:
-        """Command the robot chassis to rotate in place to global heading target_theta [rad]."""
+        """Commands the robot chassis to rotate in place to a global heading.
+
+        Args:
+            target_theta: Desired global yaw angle in radians (wrapped to `[-pi, pi)`).
+        """
         self.body_command_type = ActionType.ROTATE_TO_ANGLE
         self.command_type = ActionType.ROTATE_TO_ANGLE
         self.centre_head_on_halt = False
@@ -106,7 +195,12 @@ class RobotActionController:
         self._sync_command_type()
 
     def set_head_relative_angle(self, rel_angle: float) -> None:
-        """Command the turret to rotate to rel_angle [rad] relative to the robot chassis."""
+        """Commands the sensor turret to rotate to an angle relative to the chassis.
+
+        Args:
+            rel_angle: Desired turret angle in radians relative to the chassis
+                forward axis, clamped to `[-max_head_angle, max_head_angle]`.
+        """
         self.head_command_type = ActionType.ROTATE_HEAD_RELATIVE
         self._sync_command_type()
         self.centre_head_on_halt = False
@@ -120,12 +214,20 @@ class RobotActionController:
         self,
         target_xy: tuple[float, float] | np.ndarray,
         use_rear: bool = False,
-        assist_body_rotation: bool = True,
+        assist_body_rotation: bool = False,
     ) -> None:
-        """
-        Point either the front (use_rear=False) or rear (use_rear=True) of the offset turret
-        towards global point target_xy. If assist_body_rotation is True and the target exceeds
-        the turret's +/- 65 deg mechanical limit, the chassis rotates to bring it into range.
+        """Points either the front or rear of the offset turret towards a world coordinate.
+
+        If `assist_body_rotation` is enabled and the required bearing exceeds the
+        turret's mechanical stops (`+/- 65 deg`), the chassis automatically rotates
+        to bring the target within the turret's reachable arc (provided the chassis
+        is currently in `HALT` mode).
+
+        Args:
+            target_xy: Target world coordinates `(x, y)` in metres.
+            use_rear: If True, aims the rear turret axis (`+pi` offset) at `target_xy`.
+            assist_body_rotation: If True, allows chassis yaw assistance when the
+                target falls outside the turret's mechanical travel range.
         """
         self.head_command_type = ActionType.POINT_HEAD_AT
         self._sync_command_type()
@@ -137,7 +239,12 @@ class RobotActionController:
         self.head_action_done = False
 
     def _sync_command_type(self) -> None:
-        """Expose the active body/head command as a single display-compatible command type."""
+        """Synchronises `self.command_type` to expose a single active command identifier.
+
+        Prioritises active chassis movement commands over turret-only commands for
+        consistent telemetry and HUD status reporting, defaulting to `ActionType.HALT`
+        when both subsystems are idle.
+        """
         if self.body_command_type != ActionType.HALT:
             self.command_type = self.body_command_type
         elif self.head_command_type != ActionType.HALT:
@@ -146,15 +253,21 @@ class RobotActionController:
             self.command_type = ActionType.HALT
 
     def get_telemetry_vector(self) -> np.ndarray:
-        """
-        Return a 5-element float32 vector encoding active controller status:
-        [
-            command_type_norm,      # ActionType.value / 4.0 in [0.0, 1.0]
-            body_motion_state_norm, # body_motion_state / 2.0 in [-0.5, 1.0] (0=halt, 0.5=fwd, -0.5=rev, 1.0=rot)
-            body_action_done,       # 1.0 if body motion target is reached/stopped, else 0.0
-            head_control_state_norm,# head_control_state / 3.0 in [0.0, 1.0] (0=idle, 0.33=rel, 0.67=front, 1.0=rear)
-            head_action_done,       # 1.0 if head target is reached/idle, else 0.0
-        ]
+        """Encodes the active controller state into a 5-element normalised telemetry vector.
+
+        Vector layout:
+            0. `command_type_norm`: `ActionType.value / 4.0` in `[0.0, 1.0]`.
+            1. `body_motion_state_norm`: `body_motion_state / 2.0` in `[-0.5, 1.0]`
+               (`0.0` = halt, `0.5` = forward, `-0.5` = reverse, `1.0` = rotating).
+            2. `body_action_done`: `1.0` if the chassis motion target is reached or
+               stopped, else `0.0`.
+            3. `head_control_state_norm`: `head_control_state / 3.0` in `[0.0, 1.0]`
+               (`0.0` = idle, `0.33` = relative, `0.67` = pointing front, `1.0` = pointing rear).
+            4. `head_action_done`: `1.0` if the turret angle target is reached or idle,
+               else `0.0`.
+
+        Returns:
+            1D `np.float32` array of shape `(5,)`.
         """
         return np.array([
             float(self.command_type.value) / 4.0,
@@ -165,7 +278,22 @@ class RobotActionController:
         ], dtype=np.float32)
 
     def _compute_head_servo(self, head_angle: float, desired_head_angle: float, dt: float) -> tuple[float, bool]:
-        """Compute normalised turret angular velocity command [-1, 1] and completion flag."""
+        """Computes the normalised turret angular velocity command and completion status.
+
+        Clamps `desired_head_angle` to the turret's symmetric mechanical travel limits
+        (`[-max_head_angle, max_head_angle]`) and computes a proportional velocity
+        command scaled by `max_head_w`.
+
+        Args:
+            head_angle: Current turret angle relative to the chassis in radians.
+            desired_head_angle: Target relative turret angle in radians.
+            dt: Control integration step size in seconds.
+
+        Returns:
+            A tuple `(head_w_norm, is_done)` where `head_w_norm` is clamped to
+            `[-1.0, 1.0]` and `is_done` is True once the angular error falls within
+            `head_tolerance`.
+        """
         clamped_target = float(
             np.clip(desired_head_angle, -self.physics.max_head_angle, self.physics.max_head_angle)
         )
@@ -178,16 +306,40 @@ class RobotActionController:
         return head_w_norm, False
 
     def _compute_body_angle_pd(self, angle_err: float, curr_w: float) -> float:
-        """PD controller returning normalised differential torque [-1, 1] for chassis rotation."""
+        """Evaluates a proportional-derivative (PD) controller for chassis yaw alignment.
+
+        Args:
+            angle_err: Signed angular error `desired_theta - current_theta` in radians.
+            curr_w: Current chassis yaw rate in rad/s.
+
+        Returns:
+            Normalised differential drive torque in `[-1.0, 1.0]`.
+        """
         kp = 2.8
         kd = 0.85
         diff_drive = kp * angle_err - kd * (curr_w / self.physics.max_w)
         return float(np.clip(diff_drive, -1.0, 1.0))
 
     def compute_action(self, state: np.ndarray, dt: float = 0.1) -> tuple[np.ndarray, bool]:
-        """
-        Compute low-level motor commands [u_left, u_right, head_w_norm] in [-1, 1]
-        for independent body and turret commands and update body/head status flags.
+        """Computes closed-loop motor and turret commands for the current robot state.
+
+        Evaluates independent control laws for the active chassis command (`HALT`,
+        `MOVE_TO_POINT`, `ROTATE_TO_ANGLE`) and turret command (`ROTATE_HEAD_RELATIVE`,
+        `POINT_HEAD_AT`, or `centre_head_on_halt`). When `POINT_HEAD_AT` exceeds the
+        turret's mechanical stops and `assist_body_rotation` is enabled whilst the
+        chassis is halted, applies differential yaw torque to assist alignment.
+        Updates telemetry status flags and mixes linear and differential efforts into
+        clamped left/right wheel commands.
+
+        Args:
+            state: Current 6-element robot state vector
+                `[x, y, theta, v, w, head_angle]`.
+            dt: Control integration step size in seconds (default 0.1 s).
+
+        Returns:
+            A tuple `(action, all_done)` where `action` is a `np.float32` array
+            `[u_left, u_right, head_w_norm]` in `[-1.0, 1.0]` and `all_done` is
+            True when both chassis and turret objectives are satisfied.
         """
         x, y, theta, curr_v, curr_w, head_angle = [float(val) for val in state]
         body_done = True

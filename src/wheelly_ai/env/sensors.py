@@ -1,7 +1,74 @@
+# Copyright (c) 2026 Marco Marini, marco.marini@mmarini.org
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import numpy as np
 
 
 class SensorSuite:
+    """Simulated multi-sensor suite mounted on the Wheelly robot and its actuated turret.
+
+    Models:
+    - Dual diametrically opposed conical LiDAR rangefinders mounted on the turret
+      (each spanning a 25-degree beam cone discretised into sub-rays).
+    - A forward-facing monocular ArUco vision camera with line-of-sight occlusion
+      checks against rectangular obstacles.
+    - Six perimeter mechanical bumper segments aggregated into front and rear
+      binary contact channels.
+    - Kinematic/sensor telemetry normalisation utilities for reinforcement learning.
+
+    Attributes:
+        ray_offsets (np.ndarray): Angular mounting offsets of the LiDAR sensors
+            relative to the turret optical axis in radians.
+        num_rays (int): Total number of LiDAR sensors (default 2).
+        lidar_fov (float): Full angular beam width of each LiDAR cone in radians.
+        lidar_half_fov (float): Half angular beam width (`0.5 * lidar_fov`) in radians.
+        num_lidar_subrays (int): Number of discrete sub-rays sampled across `lidar_fov`.
+        lidar_subray_offsets (np.ndarray): Relative angular offsets in radians for
+            the sub-rays spanning `[-lidar_half_fov, lidar_half_fov]`.
+        max_lidar_range (float): Maximum LiDAR sensing range in metres (default 2.0 m).
+        grid_size (int): Edge dimension of the square egocentric local grid in cells.
+        grid_resolution (float): Spatial resolution of each local grid cell in metres.
+        robot_radius (float): Outer chassis radius in metres.
+        head_offset (np.ndarray): Turret pivot offset `(x_fwd, y_left)` in the
+            robot's local reference frame in metres.
+        lidar_radius (float): Radial distance of each LiDAR emitter from the turret
+            pivot in metres.
+        camera_offset (float): Forward mounting offset of the camera lens from the
+            turret pivot in metres.
+        camera_half_fov (float): Half horizontal field-of-view angle of the camera
+            in radians (default 30.0 deg).
+        max_aruco_range (float): Maximum ArUco marker detection distance in metres.
+        max_aruco_markers (int): Fixed buffer capacity for visible/memorised markers
+            in the RL observation space.
+        max_aruco_id (int): Upper bound used to normalise unique ArUco marker IDs.
+        bumper_margin (float): Radial contact protrusion tolerance of the mechanical
+            bumpers beyond `robot_radius` in metres.
+        front_bumper_centers (np.ndarray): Local angular centres in radians of the
+            three front bumper segments.
+        rear_bumper_centers (np.ndarray): Local angular centres in radians of the
+            three rear bumper segments.
+        bumper_half_arc (float): Effective half-angle span of each bumper segment
+            in radians.
+        local_grid_pts (np.ndarray): Pre-computed `(grid_size**2, 2)` array of
+            egocentric `(x, y)` cell offsets in metres.
+    """
     def __init__(
         self,
         ray_offsets: tuple[float, float] = (0.0, float(np.pi)),  # 2 diametrically opposed LiDAR sensors
@@ -21,6 +88,34 @@ class SensorSuite:
         bumper_margin: float = 0.005,
         bumper_deadzone: float = float(np.deg2rad(3)),
     ):
+        """Initialises sensor geometries, fields of view, and local grid coordinates.
+
+        Args:
+            ray_offsets: Angular mounting offsets of the LiDAR emitters relative
+                to the turret heading in radians.
+            lidar_fov: Full conical beam width of each LiDAR in radians.
+            num_lidar_subrays: Number of sub-rays sampled across `lidar_fov` to
+                determine minimum cone distance.
+            max_lidar_range: Maximum range of the LiDAR sensors in metres.
+            grid_size: Width and height in cells of the egocentric local grid.
+            grid_resolution: Spatial edge length per grid cell in metres.
+            robot_radius: Outer chassis radius in metres.
+            head_offset: Local `(x, y)` mounting offset of the turret pivot in metres.
+            lidar_radius: Radial distance of each LiDAR emitter from the turret
+                pivot in metres.
+            camera_offset: Forward offset of the camera optical centre from the
+                turret pivot in metres.
+            camera_fov: Total horizontal field of view of the ArUco camera in radians.
+            max_aruco_range: Maximum range in metres at which ArUco markers can be
+                detected.
+            max_aruco_markers: Maximum number of markers encoded in fixed-size
+                observation tensors.
+            max_aruco_id: Maximum valid marker ID used for `[0, 1]` normalisation.
+            bumper_margin: Radial protrusion tolerance of the mechanical bumpers in
+                metres.
+            bumper_deadzone: Angular dead zone separating adjacent bumper segments
+                in radians.
+        """
         self.ray_offsets = np.array(ray_offsets, dtype=np.float32)
         self.num_rays = len(self.ray_offsets)
         self.lidar_fov = lidar_fov
@@ -59,7 +154,17 @@ class SensorSuite:
         self.local_grid_pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
 
     def get_head_world_pos(self, x: float, y: float, theta: float) -> tuple[float, float]:
-        """Compute the head centre coordinates (hx, hy) in the global frame."""
+        """Computes the turret pivot coordinates `(hx, hy)` in the global reference frame.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+
+        Returns:
+            A tuple `(hx, hy)` containing the global coordinates of the turret
+            centre in metres.
+        """
         c, s = np.cos(theta), np.sin(theta)
         hx = x + self.head_offset[0] * c - self.head_offset[1] * s
         hy = y + self.head_offset[0] * s + self.head_offset[1] * c
@@ -68,9 +173,20 @@ class SensorSuite:
     def get_camera_world_pose(
         self, x: float, y: float, theta: float, head_angle: float
     ) -> tuple[float, float, float]:
-        """
-        Compute camera position (cx, cy) 1.5 cm forward from the head centre
-        and its global optical axis angle.
+        """Computes the camera optical centre `(cx, cy)` and global heading angle.
+
+        Positions the camera `camera_offset` (1.5 cm) forward from the turret pivot
+        along the combined chassis-plus-turret optical axis.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+
+        Returns:
+            A 3-tuple `(cx, cy, cam_angle)` giving the camera's world coordinates
+            in metres and wrapped global optical axis bearing in `[-pi, pi)`.
         """
         hx, hy = self.get_head_world_pos(x, y, theta)
         cam_angle = float((theta + head_angle + np.pi) % (2 * np.pi) - np.pi)
@@ -81,9 +197,21 @@ class SensorSuite:
     def get_lidar_origins(
         self, x: float, y: float, theta: float, head_angle: float
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Return (ox, oy, rel_angles, world_angles) for each of the 2 LiDARs
-        mounted at lidar_radius (1.5 cm) from the head centre.
+        """Computes emitter positions and beam bearings for all mounted LiDAR sensors.
+
+        Each LiDAR emitter is displaced radially by `lidar_radius` (1.5 cm) from the
+        turret pivot along its respective mounting angle.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+
+        Returns:
+            A 4-tuple `(ox, oy, rel_angles, world_angles)` of `np.ndarray` vectors
+            containing emitter world X/Y coordinates in metres, angles relative to
+            the chassis in radians, and global beam angles in radians.
         """
         hx, hy = self.get_head_world_pos(x, y, theta)
         rel_angles = head_angle + self.ray_offsets
@@ -96,7 +224,23 @@ class SensorSuite:
     def _is_line_occluded(
         self, x0: float, y0: float, x1: float, y1: float, obstacles: np.ndarray
     ) -> bool:
-        """Check whether the line of sight between (x0, y0) and (x1, y1) intersects any AABB obstacle."""
+        """Checks whether the line of sight between `(x0, y0)` and `(x1, y1)` is blocked.
+
+        Uses vectorised slab-based ray-AABB intersection testing against all
+        rectangular obstacles in the arena.
+
+        Args:
+            x0: Segment start X-coordinate in metres.
+            y0: Segment start Y-coordinate in metres.
+            x1: Segment end X-coordinate in metres.
+            y1: Segment end Y-coordinate in metres.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding
+                boxes formatted as `[x_min, y_min, x_max, y_max]`.
+
+        Returns:
+            True if any obstacle intersects the segment strictly before `(x1, y1)`,
+            False otherwise.
+        """
         if len(obstacles) == 0:
             return False
 
@@ -130,11 +274,25 @@ class SensorSuite:
         aruco_markers: np.ndarray,
         obstacles: np.ndarray,
     ) -> list[tuple[int, float]]:
-        """
-        Raw ArUco detector.
-        aruco_markers: array of shape (N, 3) with columns [marker_id, mx, my].
-        Return a list of (marker_id, rel_angle_rad) sorted by distance for markers within
-        2.0 m range, +/- 30 deg camera FOV, and unobstructed line of sight.
+        """Detects visible ArUco markers within the camera field of view and range.
+
+        Filters arena landmarks against maximum sensing range (`max_aruco_range`,
+        2.0 m), horizontal camera field of view (`+/- camera_half_fov`, 30.0 deg),
+        and unobstructed line of sight against rectangular obstacles.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            aruco_markers: Array of shape `(N, 3)` containing `[marker_id, mx, my]`
+                for each physical landmark in the arena.
+            obstacles: Array of shape `(M, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+
+        Returns:
+            List of `(marker_id, rel_angle_rad)` tuples sorted by ascending Euclidean
+            distance from the camera optical centre.
         """
         if len(aruco_markers) == 0:
             return []
@@ -170,10 +328,26 @@ class SensorSuite:
         aruco_markers: np.ndarray,
         obstacles: np.ndarray,
     ) -> np.ndarray:
-        """
-        Fixed-size observation array of shape (max_aruco_markers, 3) in float32:
-        each row is [is_detected (0/1), marker_id_norm, rel_angle_norm] where
-        rel_angle_norm = rel_angle / half_fov in [-1, 1].
+        """Encodes visible ArUco detections into a fixed-size normalised observation tensor.
+
+        Produces a deterministic `np.float32` array of shape `(max_aruco_markers, 3)`
+        ordered by ascending marker distance from the camera. Unused slots are
+        zero-padded. Each populated row encodes:
+            `[is_detected (0/1), marker_id_norm, rel_angle_norm]`
+        where `rel_angle_norm = rel_angle / camera_half_fov` lies in `[-1.0, 1.0]`.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            aruco_markers: Array of shape `(N, 3)` containing `[marker_id, mx, my]`
+                for all physical landmarks in the arena.
+            obstacles: Array of shape `(M, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+
+        Returns:
+            Normalised `np.float32` observation array of shape `(max_aruco_markers, 3)`.
         """
         obs = np.zeros((self.max_aruco_markers, 3), dtype=np.float32)
         detections = self.detect_aruco(x, y, theta, head_angle, aruco_markers, obstacles)
@@ -188,9 +362,24 @@ class SensorSuite:
     def compute_bumpers(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
-        """
-        Simulate 6 mechanical bumpers (3 front, 3 rear) around the perimeter.
-        Return a 2-element float32 vector: [front_bumper, rear_bumper] with values 0.0 or 1.0.
+        """Simulates six perimeter mechanical bumpers aggregated into two binary channels.
+
+        Evaluates contact against arena boundaries and rectangular obstacles within
+        `robot_radius + bumper_margin`, projects contact bearings into the robot's
+        local reference frame, and checks logical-OR activation across the three
+        front and three rear bumper segments while respecting inter-bumper dead zones.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            2-element `np.float32` vector `[front_bumper, rear_bumper]` with values
+            `0.0` (released) or `1.0` (depressed).
         """
         r_eff = self.robot_radius + self.bumper_margin
         contact_angles = []
@@ -231,10 +420,25 @@ class SensorSuite:
     def compute_lidar(
         self, x: float, y: float, theta: float, head_angle: float, obstacles: np.ndarray, world_size: float
     ) -> np.ndarray:
-        """
-        Cast a 25-degree FOV cone (sampled with num_lidar_subrays) from each of the 2 LiDARs
-        offset by 1.5 cm from the head centre, returning the minimum distance within each cone.
-        Return: for each of the 2 LiDARs -> [dist_norm, sin(rel_angle), cos(rel_angle)]
+        """Simulates conical time-of-flight (ToF) LiDAR range readings via vectorised raycasting.
+
+        Casts a fan of `num_lidar_subrays` across each sensor's 25-degree conical
+        field of view (`+/- 12.5 deg`) from its offset emitter position (`lidar_radius`
+        from the turret centre) against arena walls and AABB obstacles, returning
+        the minimum range detected within each cone.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            head_angle: Turret pan angle relative to the chassis in radians.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            `np.float32` array of shape `(num_rays, 3)` where each row encodes
+            `[dist_norm, sin(rel_angle), cos(rel_angle)]` with `dist_norm` in `[0.0, 1.0]`.
         """
         ox, oy, rel_angles, world_angles = self.get_lidar_origins(x, y, theta, head_angle)
 
@@ -275,6 +479,24 @@ class SensorSuite:
     def compute_local_grid(
         self, x: float, y: float, theta: float, obstacles: np.ndarray, goal: np.ndarray, world_size: float
     ) -> np.ndarray:
+        """Constructs an oracle (ground-truth) 2-channel egocentric local grid tensor.
+
+        Channel 0 encodes binary ground-truth occupancy (`1.0` for walls/obstacles,
+        `0.0` for free space) rotated into the robot's local frame. Channel 1
+        encodes an isotropic 2D Gaussian heatmap (sigma = 0.5 m) centred on `goal`.
+
+        Args:
+            x: Robot centre X-coordinate in metres.
+            y: Robot centre Y-coordinate in metres.
+            theta: Robot chassis heading angle in radians.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+            goal: 2-element world coordinate array `[gx, gy]` in metres.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            `np.float32` tensor of shape `(2, grid_size, grid_size)`.
+        """
         c, s = np.cos(theta), np.sin(theta)
         rot = np.array([[c, -s], [s, c]], dtype=np.float32)
         world_pts = self.local_grid_pts @ rot.T + np.array([x, y], dtype=np.float32)
@@ -304,9 +526,24 @@ class SensorSuite:
         max_head_angle: float,
         world_size: float,
     ) -> np.ndarray:
-        """
-        Return a 10-element float32 vector:
-        [v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal), front_bumper, rear_bumper]
+        """Computes a 10-element normalised kinematic, goal-relative, and bumper telemetry vector.
+
+        Vector layout:
+            `[v_norm, w_norm, head_norm, sin(head), cos(head), dist_norm, sin(rel_goal), cos(rel_goal), front_bumper, rear_bumper]`
+
+        Args:
+            state: Current 6-element robot state vector
+                `[x, y, theta, v, w, head_angle]`.
+            goal: 2-element world coordinate array `[gx, gy]` in metres.
+            obstacles: Array of shape `(N, 4)` containing obstacle bounding boxes
+                formatted as `[x_min, y_min, x_max, y_max]`.
+            max_v: Maximum linear speed used for velocity normalisation in m/s.
+            max_w: Maximum angular speed used for yaw-rate normalisation in rad/s.
+            max_head_angle: Maximum turret pan angle used for normalisation in radians.
+            world_size: Side length of the square 2D arena in metres.
+
+        Returns:
+            1D `np.float32` telemetry array of shape `(10,)`.
         """
         x, y, theta, v, w, head_angle = state
         dx, dy = goal[0] - x, goal[1] - y
