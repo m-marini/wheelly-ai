@@ -21,6 +21,7 @@
 import numpy as np
 
 from wheelly_ai.env.env import WheellyEnv
+from wheelly_ai.env.controller import HeadActionType, MovementActionType
 
 
 def test_continuous_action_step_does_not_require_discrete_controller():
@@ -104,3 +105,45 @@ def test_movement_and_head_commands_remain_independent():
     assert env.controller.body_action_done is False
     assert env.controller.head_action_done is False
     env.close()
+
+
+def test_controller_exposes_distinct_movement_and_head_controllers():
+    env = WheellyEnv(num_obstacles=0)
+    env.reset(seed=5)
+
+    env.set_movement_command(
+        "move_to_point",
+        target_xy=np.array([8.0, 8.0], dtype=np.float32),
+    )
+    env.set_head_command(
+        "rotate_head_relative",
+        rel_angle=np.deg2rad(30.0),
+    )
+
+    assert env.controller.movement.command_type.name == "MOVE_TO_POINT"
+    assert env.controller.head.command_type.name == "ROTATE_HEAD_RELATIVE"
+
+    env.set_movement_command("halt")
+    assert env.controller.movement.command_type.name == "HALT"
+    assert env.controller.head.command_type.name == "ROTATE_HEAD_RELATIVE"
+    env.close()
+
+
+def test_halt_is_not_a_head_action():
+    env = WheellyEnv(num_obstacles=0)
+    env.reset(seed=5)
+
+    try:
+        env.set_head_command("halt")
+    except ValueError as error:
+        assert "not a head action" in str(error)
+    else:
+        raise AssertionError("HALT was accepted as a head action")
+    finally:
+        env.close()
+
+
+def test_movement_and_head_action_types_are_separate():
+    assert MovementActionType.HALT.name == "HALT"
+    assert HeadActionType.ROTATE_HEAD_RELATIVE.name == "ROTATE_HEAD_RELATIVE"
+    assert not hasattr(HeadActionType, "HALT")

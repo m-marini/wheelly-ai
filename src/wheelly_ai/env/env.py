@@ -24,7 +24,11 @@ import numpy as np
 from .physics import RobotPhysics
 from .sensors import SensorSuite
 from .mapper import OccupancyMapper
-from .controller import RobotActionController, ActionType
+from .controller import (
+    HeadActionType,
+    MovementActionType,
+    RobotActionController,
+)
 
 
 class WheellyEnv(gym.Env):
@@ -219,39 +223,42 @@ class WheellyEnv(gym.Env):
         self.window = None
         self.clock = None
 
-    def set_command(self, command: ActionType | str, **kwargs) -> None:
+    def set_command(self, command: MovementActionType | HeadActionType | str, **kwargs) -> None:
         """Configures a high-level command on the internal controller and refreshes the 1000 ms watchdog.
 
         Supported commands and keyword arguments:
-            - `'halt'` / `ActionType.HALT`: `centre_head` (bool, default False).
-            - `'move_to_point'` / `ActionType.MOVE_TO_POINT`: `target_xy` (tuple[float, float]),
+            - `'halt'` / `MovementActionType.HALT`: `centre_head` (bool, default False).
+            - `'move_to_point'` / `MovementActionType.MOVE_TO_POINT`: `target_xy` (tuple[float, float]),
               `reverse` (bool, default False).
-            - `'rotate_to_angle'` / `ActionType.ROTATE_TO_ANGLE`: `target_theta` (float, rad).
-            - `'rotate_head_relative'` / `ActionType.ROTATE_HEAD_RELATIVE`: `rel_angle` (float, rad).
-            - `'point_head_at'` / `ActionType.POINT_HEAD_AT`: `target_xy` (tuple[float, float]),
+            - `'rotate_to_angle'` / `MovementActionType.ROTATE_TO_ANGLE`: `target_theta` (float, rad).
+            - `'rotate_head_relative'` / `HeadActionType.ROTATE_HEAD_RELATIVE`: `rel_angle` (float, rad).
+            - `'point_head_at'` / `HeadActionType.POINT_HEAD_AT`: `target_xy` (tuple[float, float]),
               `use_rear` (bool, default False), `assist_body_rotation` (bool, default True).
 
         Args:
-            command: High-level action identifier as an `ActionType` enum member or
+            command: High-level action identifier as a movement/head enum member or
                 case-insensitive string.
             **kwargs: Command-specific parameters forwarded to `RobotActionController`.
 
         Raises:
-            KeyError: If `command` is a string that does not match any `ActionType` member.
+            KeyError: If `command` is a string that does not match a supported enum member.
             ValueError: If `command` is not a supported high-level action type.
         """
         if isinstance(command, str):
-            command = ActionType[command.upper()]
+            if command.upper() in MovementActionType.__members__:
+                command = MovementActionType[command.upper()]
+            else:
+                command = HeadActionType[command.upper()]
 
-        if command == ActionType.HALT:
+        if command == MovementActionType.HALT:
             self.controller.set_halt(centre_head=bool(kwargs.get("centre_head", False)))
-        elif command == ActionType.MOVE_TO_POINT:
+        elif command == MovementActionType.MOVE_TO_POINT:
             self.controller.set_move_to_point(**kwargs)
-        elif command == ActionType.ROTATE_TO_ANGLE:
+        elif command == MovementActionType.ROTATE_TO_ANGLE:
             self.controller.set_rotate_to_angle(**kwargs)
-        elif command == ActionType.ROTATE_HEAD_RELATIVE:
+        elif command == HeadActionType.ROTATE_HEAD_RELATIVE:
             self.controller.set_head_relative_angle(**kwargs)
-        elif command == ActionType.POINT_HEAD_AT:
+        elif command == HeadActionType.POINT_HEAD_AT:
             self.controller.set_point_head_at(**kwargs)
         else:
             raise ValueError(f"Unsupported command: {command}")
@@ -259,14 +266,14 @@ class WheellyEnv(gym.Env):
         self.command_received_this_cycle = True
         self.watchdog_triggered = False
 
-    def set_movement_command(self, command: ActionType | str, **kwargs) -> None:
+    def set_movement_command(self, command: MovementActionType | str, **kwargs) -> None:
         """Sets only the chassis movement command, preserving any active turret command.
 
         Refreshes the 1000 ms watchdog timer upon invocation.
 
         Args:
             command: Chassis motion identifier (`HALT`, `MOVE_TO_POINT`, or
-                `ROTATE_TO_ANGLE`) as an `ActionType` enum or string.
+                `ROTATE_TO_ANGLE`) as a `MovementActionType` enum or string.
             **kwargs: Movement-specific parameters forwarded to `RobotActionController`.
 
         Raises:
@@ -274,13 +281,21 @@ class WheellyEnv(gym.Env):
             ValueError: If `command` is a turret-only or unsupported action type.
         """
         if isinstance(command, str):
-            command = ActionType[command.upper()]
+            try:
+                command = MovementActionType[command.upper()]
+            except KeyError as error:
+                raise ValueError(f"Unsupported movement command: {command}") from error
+        if not isinstance(command, MovementActionType):
+            raise ValueError(f"Unsupported movement command: {command}")
 
-        if command == ActionType.HALT:
-            self.controller.set_halt(centre_head=bool(kwargs.get("centre_head", False)))
-        elif command == ActionType.MOVE_TO_POINT:
+        if command == MovementActionType.HALT:
+            self.controller.movement.set_halt()
+            self.controller.body_command_type = MovementActionType.HALT
+            self.controller.body_motion_state = 0
+            self.controller.body_action_done = False
+        elif command == MovementActionType.MOVE_TO_POINT:
             self.controller.set_move_to_point(**kwargs)
-        elif command == ActionType.ROTATE_TO_ANGLE:
+        elif command == MovementActionType.ROTATE_TO_ANGLE:
             self.controller.set_rotate_to_angle(**kwargs)
         else:
             raise ValueError(f"Unsupported movement command: {command}")
@@ -288,15 +303,15 @@ class WheellyEnv(gym.Env):
         self.command_received_this_cycle = True
         self.watchdog_triggered = False
 
-    def set_head_command(self, command: ActionType | str, **kwargs) -> None:
+    def set_head_command(self, command: HeadActionType | str, **kwargs) -> None:
         """Sets only the sensor turret command, preserving any active chassis movement command.
 
         Synchronises the composite controller command type and refreshes the 1000 ms
         watchdog timer.
 
         Args:
-            command: Turret control identifier (`HALT`, `ROTATE_HEAD_RELATIVE`, or
-                `POINT_HEAD_AT`) as an `ActionType` enum or string.
+            command: Turret control identifier (`ROTATE_HEAD_RELATIVE` or
+                `POINT_HEAD_AT`) as a `HeadActionType` enum or string.
             **kwargs: Turret-specific parameters forwarded to `RobotActionController`.
 
         Raises:
@@ -304,16 +319,18 @@ class WheellyEnv(gym.Env):
             ValueError: If `command` is a chassis-only or unsupported action type.
         """
         if isinstance(command, str):
-            command = ActionType[command.upper()]
+            if command.upper() == "HALT":
+                raise ValueError("HALT is not a head action; use ROTATE_HEAD_RELATIVE with rel_angle=0")
+            try:
+                command = HeadActionType[command.upper()]
+            except KeyError as error:
+                raise ValueError(f"Unsupported head command: {command}") from error
+        if not isinstance(command, HeadActionType):
+            raise ValueError(f"Unsupported head command: {command}")
 
-        if command == ActionType.HALT:
-            self.controller.head_command_type = ActionType.HALT
-            self.controller.centre_head_on_halt = False
-            self.controller.head_control_state = 0
-            self.controller.head_action_done = True
-        elif command == ActionType.ROTATE_HEAD_RELATIVE:
+        if command == HeadActionType.ROTATE_HEAD_RELATIVE:
             self.controller.set_head_relative_angle(**kwargs)
-        elif command == ActionType.POINT_HEAD_AT:
+        elif command == HeadActionType.POINT_HEAD_AT:
             self.controller.set_point_head_at(**kwargs)
         else:
             raise ValueError(f"Unsupported head command: {command}")

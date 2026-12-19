@@ -214,6 +214,7 @@ class RobotPhysics:
             True if a physical chassis collision occurs, False otherwise.
         """
         r = self.robot_radius
+        # Checks for world size limits
         if x - r < 0.0 or x + r > world_size or y - r < 0.0 or y + r > world_size:
             return True
         if len(obstacles) == 0:
