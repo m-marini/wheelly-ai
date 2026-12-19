@@ -223,49 +223,6 @@ class WheellyEnv(gym.Env):
         self.window = None
         self.clock = None
 
-    def set_command(self, command: MovementActionType | HeadActionType | str, **kwargs) -> None:
-        """Configures a high-level command on the internal controller and refreshes the 1000 ms watchdog.
-
-        Supported commands and keyword arguments:
-            - `'halt'` / `MovementActionType.HALT`: `centre_head` (bool, default False).
-            - `'move_to_point'` / `MovementActionType.MOVE_TO_POINT`: `target_xy` (tuple[float, float]),
-              `reverse` (bool, default False).
-            - `'rotate_to_angle'` / `MovementActionType.ROTATE_TO_ANGLE`: `target_theta` (float, rad).
-            - `'rotate_head_relative'` / `HeadActionType.ROTATE_HEAD_RELATIVE`: `rel_angle` (float, rad).
-            - `'point_head_at'` / `HeadActionType.POINT_HEAD_AT`: `target_xy` (tuple[float, float]),
-              `use_rear` (bool, default False), `assist_body_rotation` (bool, default True).
-
-        Args:
-            command: High-level action identifier as a movement/head enum member or
-                case-insensitive string.
-            **kwargs: Command-specific parameters forwarded to `RobotActionController`.
-
-        Raises:
-            KeyError: If `command` is a string that does not match a supported enum member.
-            ValueError: If `command` is not a supported high-level action type.
-        """
-        if isinstance(command, str):
-            if command.upper() in MovementActionType.__members__:
-                command = MovementActionType[command.upper()]
-            else:
-                command = HeadActionType[command.upper()]
-
-        if command == MovementActionType.HALT:
-            self.controller.set_halt(centre_head=bool(kwargs.get("centre_head", False)))
-        elif command == MovementActionType.MOVE_TO_POINT:
-            self.controller.set_move_to_point(**kwargs)
-        elif command == MovementActionType.ROTATE_TO_ANGLE:
-            self.controller.set_rotate_to_angle(**kwargs)
-        elif command == HeadActionType.ROTATE_HEAD_RELATIVE:
-            self.controller.set_head_relative_angle(**kwargs)
-        elif command == HeadActionType.POINT_HEAD_AT:
-            self.controller.set_point_head_at(**kwargs)
-        else:
-            raise ValueError(f"Unsupported command: {command}")
-
-        self.command_received_this_cycle = True
-        self.watchdog_triggered = False
-
     def set_movement_command(self, command: MovementActionType | str, **kwargs) -> None:
         """Sets only the chassis movement command, preserving any active turret command.
 
@@ -1252,16 +1209,22 @@ class WheellyEnv(gym.Env):
             (int((hx + 0.16 * np.cos(theta + head_angle)) * scale), int((hy + 0.16 * np.sin(theta + head_angle)) * scale)), 3,
         )
 
-        # HUD overlay showing multi-rate clocks, watchdog status, and memorised ArUco count
+        # HUD overlay showing each action's progress, clocks, and memorised ArUco count
         sim_time = self.physics_substep * self.dt
         wdg_tag = " | WDG:TIMEOUT" if self.watchdog_triggered else ""
-        hud_text = (
+        body_status = "RUNNING" if not self.controller.body_action_done else "DONE"
+        head_status = "RUNNING" if not self.controller.head_action_done else "DONE"
+        action_text = (
+            f"MOVE:{self.controller.body_command_type.name} [{body_status}] | "
+            f"HEAD:{self.controller.head_command_type.name} [{head_status}]"
+        )
+        info_text = (
             f"T:{sim_time:5.1f}s (INF#{self.current_step}) | "
-            f"CMD:{self.controller.command_type.name} | "
             f"ARUCO_MEM:{len(self.detected_aruco_memory)}/{len(self.aruco_markers)}{wdg_tag}"
         )
-        hud_surf = self.font.render(hud_text, True, (192, 57, 43) if self.watchdog_triggered else (30, 35, 45))
-        self.window.blit(hud_surf, (8, 8))
+        hud_color = (192, 57, 43) if self.watchdog_triggered else (30, 35, 45)
+        self.window.blit(self.font.render(action_text, True, hud_color), (8, 8))
+        self.window.blit(self.font.render(info_text, True, hud_color), (8, 28))
 
         # Right side panel: Egocentric occupancy patch view
         pygame.draw.rect(self.window, (35, 39, 46), pygame.Rect(px_size, 0, panel_w, px_size))

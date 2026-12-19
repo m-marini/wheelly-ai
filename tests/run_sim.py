@@ -60,10 +60,10 @@ def run_simulation(seed: int = 1234, max_steps: int = 120000) -> None:
             (default 120000).
     """
     env = WheellyEnv(
-        world_size=14.0,
+        world_size=13.8,
         num_obstacles=8,
         num_aruco_markers=4,
-        goal_marker_id=10,
+        goal_marker_id=1,
         max_steps=max_steps,
         render_mode="human",
     )
@@ -82,23 +82,23 @@ def run_simulation(seed: int = 1234, max_steps: int = 120000) -> None:
             # 1. If the goal ArUco marker (#10) has been spotted and memorised, navigate to its estimated position
             if 10 in aruco_mem:
                 target_xy = (aruco_mem[10]["x"], aruco_mem[10]["y"])
-                env.set_command("move_to_point", target_xy=target_xy, reverse=False)
+                env.set_movement_command("move_to_point", target_xy=target_xy, reverse=False)
 
             # 2. If blocked in front, reverse slightly to clear the obstacle
             elif env.block_forward:
                 x, y, theta, _, _, _ = env.state
                 back_xy = (x - 0.6 * np.cos(theta), y - 0.6 * np.sin(theta))
-                env.set_command("move_to_point", target_xy=back_xy, reverse=True)
+                env.set_movement_command("move_to_point", target_xy=back_xy, reverse=True)
 
             # 3. Sweep turret every 3 inference cycles while advancing towards the goal
             elif env.current_step % 3 == 0:
                 target_head = float(scan_angles[scan_idx % len(scan_angles)])
                 scan_idx += 1
-                env.set_command("rotate_head_relative", rel_angle=target_head)
+                env.set_head_command("rotate_head_relative", rel_angle=target_head)
 
             # 4. Otherwise advance towards the goal coordinates
             else:
-                env.set_command("move_to_point", target_xy=tuple(env.goal), reverse=False)
+                env.set_movement_command("move_to_point", target_xy=tuple(env.goal), reverse=False)
 
             # Execute one 1000 ms cycle (10 physics substeps of 100 ms each)
             obs, reward, terminated, truncated, info = env.step_command()
