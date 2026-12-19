@@ -37,7 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from wheelly_ai.env.env import WheellyEnv
 
-def run_simulation(seed: int = 1234, max_steps: int = 120000) -> None:
+def run_simulation(seed: int = 42, max_steps: int = 120000) -> None:
     """Runs an interactive closed-loop simulation of `WheellyEnv` with live Pygame rendering.
 
     Instantiates the multi-rate simulation environment and executes a rule-based

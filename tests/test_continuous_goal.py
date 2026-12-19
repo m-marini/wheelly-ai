@@ -165,6 +165,56 @@ def test_halt_controller_requests_zero_wheel_speeds():
     assert all_done is False
 
 
+def test_move_to_point_completes_inside_distance_tolerance():
+    movement = MovementActionController(RobotPhysics())
+    movement.set_move_to_point((1.0, 0.0))
+
+    net_speed, yaw_speed, done = movement.compute(
+        np.array([0.95, 0.0, 0.0, 0.2, 0.3, 0.0], dtype=np.float32)
+    )
+
+    assert net_speed == 0.0
+    assert yaw_speed == 0.0
+    assert done is True
+    assert movement.action_done is True
+
+    _, _, outside_done = movement.compute(
+        np.array([0.89, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+    assert outside_done is False
+
+
+def test_move_to_point_speed_reaches_maximum_at_deceleration_distance():
+    movement = MovementActionController(RobotPhysics())
+    movement.set_move_to_point((0.0, 0.4))
+
+    linear_speed, yaw_speed, done = movement.compute(np.zeros(6, dtype=np.float32))
+
+    assert linear_speed == 1.0
+    assert yaw_speed == 1.0
+    assert done is False
+
+
+def test_move_to_point_combines_distance_and_yaw_speed_setpoints():
+    physics = RobotPhysics()
+    controller = RobotActionController(physics)
+    distance = 0.2
+    heading_error = np.deg2rad(15.0)
+    target = (
+        distance * np.cos(heading_error),
+        distance * np.sin(heading_error),
+    )
+    controller.set_move_to_point(target)
+
+    action, done = controller.compute_action(np.zeros(6, dtype=np.float32))
+    linear_speed = 0.5 * (action[0] + action[1])
+    yaw_speed = (action[1] - action[0]) * physics.max_v / physics.wheel_track
+
+    assert done is False
+    assert np.isclose(linear_speed, 0.5, atol=1e-6)
+    assert np.isclose(yaw_speed, 0.5 * physics.max_w, atol=1e-6)
+
+
 def test_rotation_completes_inside_angle_tolerance_even_while_turning():
     movement = MovementActionController(RobotPhysics(), angle_tolerance=0.1)
     movement.set_rotate_to_angle(0.0)

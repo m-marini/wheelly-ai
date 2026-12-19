@@ -55,7 +55,7 @@ class MovementActionController:
     def __init__(
         self,
         physics: RobotPhysics,
-        pos_tolerance: float = 0.05,
+        pos_tolerance: float = 0.1,
         angle_tolerance: float = float(np.deg2rad(5.0)),
         vel_tolerance: float = 0.015,
         w_tolerance: float = float(np.deg2rad(2.0)),
@@ -129,24 +129,18 @@ class MovementActionController:
             if dist <= self.pos_tolerance:
                 net_drive = 0.0
                 diff_drive = 0.0
-                done = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
-                self.motion_state = 0 if done else (-1 if self.reverse else 1)
-                self.action_done = bool(done)
-                return net_drive, diff_drive, bool(done)
+                self.motion_state = 0
+                self.action_done = True
+                return net_drive, diff_drive, True
 
             bearing = float(np.arctan2(dy, dx))
             desired_heading = _wrap_angle(bearing + np.pi) if self.reverse else bearing
             heading_err = _wrap_angle(desired_heading - theta)
             diff_drive = self._compute_yaw_speed(heading_err)
-            alignment = max(0.0, float(np.cos(heading_err)))
-            speed_gain = float(np.clip(dist * 3.5, 0.25, 1.0)) * (alignment ** 2)
+            speed_gain = float(np.clip(dist / 0.4, 0.0, 1.0))
             direction = -1.0 if self.reverse else 1.0
             net_drive = float(np.clip(direction * speed_gain, -1.0, 1.0))
-            if abs(heading_err) > np.deg2rad(60.0):
-                net_drive = 0.0
-                self.motion_state = 2
-            else:
-                self.motion_state = -1 if self.reverse else 1
+            self.motion_state = -1 if self.reverse else 1
             self.action_done = False
             return net_drive, diff_drive, False
 
@@ -277,7 +271,7 @@ class RobotActionController:
         physics (RobotPhysics): Reference physical model defining velocity,
             wheel track, and turret mechanical limits.
         pos_tolerance (float): Euclidean distance threshold in metres for
-            waypoint arrival (default 0.05 m).
+            waypoint arrival (default 0.1 m).
         angle_tolerance (float): Heading error threshold in radians for chassis
             rotation completion (default 5.0 deg).
         head_tolerance (float): Turret angle error threshold in radians for
@@ -314,7 +308,7 @@ class RobotActionController:
     def __init__(
         self,
         physics: RobotPhysics,
-        pos_tolerance: float = 0.05,                        # 5 cm position arrival threshold
+        pos_tolerance: float = 0.1,                         # 10 cm position arrival threshold
         angle_tolerance: float = float(np.deg2rad(5.0)),    # 5 deg body heading threshold
         head_tolerance: float = float(np.deg2rad(1.5)),     # 1.5 deg turret angle threshold
         vel_tolerance: float = 0.015,                       # 1.5 cm/s stop threshold
