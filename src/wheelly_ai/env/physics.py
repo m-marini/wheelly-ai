@@ -20,7 +20,6 @@
 
 import numpy as np
 
-
 class RobotPhysics:
     """2D rigid-body kinematics, dynamics, and bumper collision model for Wheelly.
 
@@ -72,6 +71,7 @@ class RobotPhysics:
         head_offset: tuple[float, float] = (0.08, 0.0), # head position in robot frame (x forward, y left) in metres
         bumper_margin: float = 0.005,                   # 5 mm contact protrusion/tolerance
         bumper_deadzone: float = float(np.deg2rad(3)),  # 3 deg dead zone between adjacent bumpers
+        friction_threshold: float = 0.1,                # 100 mN static/sliding wheel friction threshold [N]
     ):
         """Initialises the physical parameters and viscous damping coefficients.
 
@@ -94,6 +94,8 @@ class RobotPhysics:
                 beyond `robot_radius` in metres.
             bumper_deadzone: Angular gap separating neighbouring bumper switches
                 in radians.
+            friction_threshold: Minimum tangential wheel force required to
+                overcome static friction, in Newtons.
         """
         self.robot_radius = robot_radius
         self.wheel_track = wheel_track
@@ -108,6 +110,7 @@ class RobotPhysics:
         self.head_offset = np.array(head_offset, dtype=np.float32)
         self.bumper_margin = bumper_margin
         self.bumper_deadzone = bumper_deadzone
+        self.friction_threshold = max(0.0, friction_threshold)
 
         # Viscous damping calibrated to reach max_v and max_w under constant full thrust
         self.linear_damping = (2.0 * self.max_wheel_force) / self.max_v
@@ -162,6 +165,13 @@ class RobotPhysics:
         f_left = float(np.clip(action[0], -1.0, 1.0)) * self.max_wheel_force
         f_right = float(np.clip(action[1], -1.0, 1.0)) * self.max_wheel_force
         head_w = float(np.clip(action[2], -1.0, 1.0)) * self.max_head_w
+
+        # Coulomb/static friction: below the threshold the wheel cannot
+        # overcome the resisting force and therefore produces no traction.
+        if abs(f_left) < self.friction_threshold:
+            f_left = 0.0
+        if abs(f_right) < self.friction_threshold:
+            f_right = 0.0
 
         # Linear dynamics: F_net = (F_R + F_L) - b_v * v
         net_force = (f_right + f_left) - self.linear_damping * curr_v
