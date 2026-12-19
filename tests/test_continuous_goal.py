@@ -215,6 +215,62 @@ def test_move_to_point_combines_distance_and_yaw_speed_setpoints():
     assert np.isclose(yaw_speed, 0.5 * physics.max_w, atol=1e-6)
 
 
+def test_head_point_tracking_skips_rotation_inside_minimum_distance():
+    physics = RobotPhysics()
+    controller = RobotActionController(physics)
+    controller.set_point_head_at((0.08, 0.2))
+
+    action, done = controller.compute_action(np.zeros(6, dtype=np.float32))
+
+    assert action[2] == 0.0
+    assert controller.head_action_done is True
+    assert done is True
+
+
+def test_head_point_tracking_rotates_outside_minimum_distance():
+    physics = RobotPhysics()
+    controller = RobotActionController(physics)
+    controller.set_point_head_at((0.08, 0.31))
+
+    action, done = controller.compute_action(np.zeros(6, dtype=np.float32))
+
+    assert action[2] > 0.0
+    assert controller.head_action_done is False
+    assert done is False
+
+
+def test_head_point_tracking_does_not_rotate_the_body():
+    physics = RobotPhysics()
+    controller = RobotActionController(physics)
+    controller.set_point_head_at((0.08, 1.0))
+
+    action, done = controller.compute_action(np.zeros(6, dtype=np.float32))
+
+    assert np.array_equal(action[:2], np.zeros(2, dtype=np.float32))
+    assert action[2] > 0.0
+    assert controller.body_command_type is MovementActionType.HALT
+    assert done is False
+
+
+def test_head_point_tracking_completes_at_mechanical_limit_for_unreachable_target():
+    physics = RobotPhysics()
+    controller = RobotActionController(physics)
+    controller.set_point_head_at((-1.0, 0.0))
+    turning_action, turning_done = controller.compute_action(np.zeros(6, dtype=np.float32))
+    state = np.array(
+        [0.0, 0.0, 0.0, 0.0, 0.0, -physics.max_head_angle],
+        dtype=np.float32,
+    )
+
+    action, done = controller.compute_action(state)
+
+    assert turning_action[2] == -1.0
+    assert turning_done is False
+    assert action[2] == 0.0
+    assert controller.head_action_done is True
+    assert done is True
+
+
 def test_rotation_completes_inside_angle_tolerance_even_while_turning():
     movement = MovementActionController(RobotPhysics(), angle_tolerance=0.1)
     movement.set_rotate_to_angle(0.0)

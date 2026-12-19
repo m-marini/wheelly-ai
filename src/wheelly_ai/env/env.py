@@ -300,7 +300,7 @@ class WheellyEnv(gym.Env):
     def step_command(self):
         """Advances the environment by one 1000 ms inference cycle using the internal controller.
 
-        If a command was dispatched via `set_command()`, `set_movement_command()`, or
+        If a command was dispatched via `set_movement_command()` or
         `set_head_command()` prior to calling this method, the controller executes it
         across the 10 physics substeps. Otherwise, the 1 Hz safety watchdog halts the
         robot and centres the turret forward (0.0 rad).
@@ -902,7 +902,7 @@ class WheellyEnv(gym.Env):
         """Advances the simulation by one 1000 ms inference cycle (10 physics substeps).
 
         Watchdog behaviour:
-            If neither a raw `action` nor a `set_command()` call was received during
+            If neither a raw `action` nor a movement/head command was received during
             this 1000 ms cycle, the robot automatically triggers `HALT` and centres
             the turret to 0.0 rad (front).
 

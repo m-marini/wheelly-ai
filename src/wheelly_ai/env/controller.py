@@ -108,15 +108,12 @@ class MovementActionController:
     def compute(
         self,
         state: np.ndarray,
-        body_assist_error: float | None = None,
     ) -> tuple[float, float, bool]:
         x, y, theta, curr_v, curr_w, _ = [float(val) for val in state]
 
         if self.command_type == MovementActionType.HALT:
             net_drive = 0.0
             diff_drive = 0.0
-            if body_assist_error is not None:
-                diff_drive = self._compute_yaw_speed(body_assist_error)
             is_stopped = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
             self.motion_state = 0
             self.action_done = bool(is_stopped)
@@ -171,14 +168,17 @@ class HeadActionController:
         self,
         physics: RobotPhysics,
         head_tolerance: float = float(np.deg2rad(1.5)),
+        min_target_distance: float = 0.3,
     ):
+        if not np.isfinite(min_target_distance) or min_target_distance < 0.0:
+            raise ValueError("min_target_distance must be a finite non-negative distance")
         self.physics = physics
         self.head_tolerance = head_tolerance
+        self.min_target_distance = min_target_distance
         self.command_type = HeadActionType.ROTATE_HEAD_RELATIVE
         self.target_angle = 0.0
         self.target_point: np.ndarray | None = None
         self.use_rear = False
-        self.assist_body_rotation = False
         self.control_state = 0
         self.action_done = True
 
@@ -197,12 +197,10 @@ class HeadActionController:
         self,
         target_xy: tuple[float, float] | np.ndarray,
         use_rear: bool = False,
-        assist_body_rotation: bool = False,
     ) -> None:
         self.command_type = HeadActionType.POINT_HEAD_AT
         self.target_point = np.asarray(target_xy, dtype=np.float32)
         self.use_rear = bool(use_rear)
-        self.assist_body_rotation = bool(assist_body_rotation)
         self.control_state = 3 if self.use_rear else 2
         self.action_done = False
 
@@ -218,44 +216,36 @@ class HeadActionController:
         self,
         state: np.ndarray,
         dt: float = 0.1,
-        movement_command: MovementActionType = MovementActionType.HALT,
-    ) -> tuple[float, bool, float | None]:
+    ) -> tuple[float, bool]:
         x, y, theta, _, _, head_angle = [float(val) for val in state]
-        body_assist_error: float | None = None
 
         if self.command_type == HeadActionType.ROTATE_HEAD_RELATIVE:
             head_w, done = self._compute_servo(head_angle, self.target_angle, dt)
             self.control_state = 0 if done else 1
             self.action_done = bool(done)
-            return head_w, bool(done), None
+            return head_w, bool(done)
 
         if self.command_type == HeadActionType.POINT_HEAD_AT and self.target_point is not None:
             hx, hy = self.physics.get_head_world_pos(x, y, theta)
             dx = float(self.target_point[0]) - hx
             dy = float(self.target_point[1]) - hy
+            if np.hypot(dx, dy) < self.min_target_distance:
+                self.control_state = 0
+                self.action_done = True
+                return 0.0, True
             world_bearing = float(np.arctan2(dy, dx))
             desired_world = _wrap_angle(world_bearing + np.pi) if self.use_rear else world_bearing
             desired_relative = _wrap_angle(desired_world - theta)
-            if self.assist_body_rotation and abs(desired_relative) > self.physics.max_head_angle:
-                excess = (
-                    desired_relative - self.physics.max_head_angle
-                    if desired_relative > 0.0
-                    else desired_relative + self.physics.max_head_angle
-                )
-                if movement_command == MovementActionType.HALT:
-                    body_assist_error = excess
             target = float(np.clip(desired_relative, -self.physics.max_head_angle, self.physics.max_head_angle))
             head_w, servo_done = self._compute_servo(head_angle, target, dt)
-            within_limit = abs(desired_relative) <= (self.physics.max_head_angle + self.head_tolerance)
-            body_aligned = body_assist_error is None or abs(body_assist_error) <= float(self.head_tolerance)
-            done = bool(servo_done and within_limit and body_aligned)
+            done = bool(servo_done)
             self.control_state = 0 if done else (3 if self.use_rear else 2)
             self.action_done = bool(done)
-            return head_w, bool(done), body_assist_error
+            return head_w, bool(done)
 
         self.control_state = 0
         self.action_done = True
-        return 0.0, True, None
+        return 0.0, True
 
 
 class RobotActionController:
@@ -294,8 +284,6 @@ class RobotActionController:
         reverse (bool): If True, executes `MOVE_TO_POINT` in reverse gear.
         use_rear_head (bool): If True, aligns the rear sensor of the turret with
             `target_head_point` instead of the front optical axis.
-        assist_body_rotation (bool): If True, rotates the chassis to bring
-            targets exceeding the turret's +/- 65 deg limits within reach.
         body_motion_state (int): Chassis motion telemetry code (`0` = HALT/IDLE,
             `1` = MOVING_FORWARD, `-1` = MOVING_BACKWARD, `2` = ROTATING).
         body_action_done (bool): True when the active chassis target is reached
@@ -314,6 +302,7 @@ class RobotActionController:
         vel_tolerance: float = 0.015,                       # 1.5 cm/s stop threshold
         w_tolerance: float = float(np.deg2rad(2.0)),        # 2 deg/s angular stop threshold
         max_yaw_speed_error: float = float(np.deg2rad(30.0)),
+        head_target_min_distance: float = 0.3,
     ):
         """Initialises the closed-loop controller and resets telemetry flags.
 
@@ -326,6 +315,8 @@ class RobotActionController:
             w_tolerance: Residual angular velocity threshold in rad/s for full stop.
             max_yaw_speed_error: Absolute heading error in radians at which the
                 commanded yaw speed reaches the physical `max_w`.
+            head_target_min_distance: Minimum head-to-target distance in metres
+                for point-tracking rotation corrections.
         """
         self.physics = physics
         self.pos_tolerance = pos_tolerance
@@ -334,6 +325,7 @@ class RobotActionController:
         self.vel_tolerance = vel_tolerance
         self.w_tolerance = w_tolerance
         self.max_yaw_speed_error = max_yaw_speed_error
+        self.head_target_min_distance = head_target_min_distance
         self.movement = MovementActionController(
             physics,
             pos_tolerance=pos_tolerance,
@@ -345,6 +337,7 @@ class RobotActionController:
         self.head = HeadActionController(
             physics,
             head_tolerance=head_tolerance,
+            min_target_distance=head_target_min_distance,
         )
 
         # Current active command state
@@ -358,7 +351,6 @@ class RobotActionController:
         self.head_target_angle: float = 0.0
         self.reverse: bool = False
         self.use_rear_head: bool = False
-        self.assist_body_rotation: bool = True
 
         # Telemetry status flags:
         # body_motion_state: 0 = HALT/IDLE, 1 = MOVING_FORWARD, -1 = MOVING_BACKWARD, 2 = ROTATING
@@ -446,27 +438,18 @@ class RobotActionController:
         self,
         target_xy: tuple[float, float] | np.ndarray,
         use_rear: bool = False,
-        assist_body_rotation: bool = False,
     ) -> None:
         """Points either the front or rear of the offset turret towards a world coordinate.
-
-        If `assist_body_rotation` is enabled and the required bearing exceeds the
-        turret's mechanical stops (`+/- 65 deg`), the chassis automatically rotates
-        to bring the target within the turret's reachable arc (provided the chassis
-        is currently in `HALT` mode).
 
         Args:
             target_xy: Target world coordinates `(x, y)` in metres.
             use_rear: If True, aims the rear turret axis (`+pi` offset) at `target_xy`.
-            assist_body_rotation: If True, allows chassis yaw assistance when the
-                target falls outside the turret's mechanical travel range.
         """
         self.head_command_type = HeadActionType.POINT_HEAD_AT
-        self.head.set_point_at(target_xy, use_rear=use_rear, assist_body_rotation=assist_body_rotation)
+        self.head.set_point_at(target_xy, use_rear=use_rear)
         self._sync_command_type()
         self.target_head_point = np.asarray(target_xy, dtype=np.float32)
         self.use_rear_head = bool(use_rear)
-        self.assist_body_rotation = bool(assist_body_rotation)
         self.head_control_state = 3 if self.use_rear_head else 2
         self.head_action_done = False
 
@@ -540,9 +523,7 @@ class RobotActionController:
 
         Evaluates independent control laws for the active chassis command (`HALT`,
         `MOVE_TO_POINT`, `ROTATE_TO_ANGLE`) and turret command (`ROTATE_HEAD_RELATIVE`,
-        `POINT_HEAD_AT`). When `POINT_HEAD_AT` exceeds the
-        turret's mechanical stops and `assist_body_rotation` is enabled whilst the
-        chassis is halted, commands yaw speed to assist alignment.
+        `POINT_HEAD_AT`).
         Updates telemetry status flags and converts desired linear and angular
         velocities into clamped left/right wheel-speed setpoints.
 
@@ -567,17 +548,12 @@ class RobotActionController:
         self.head.target_angle = self.head_target_angle
         self.head.target_point = self.target_head_point
         self.head.use_rear = self.use_rear_head
-        self.head.assist_body_rotation = self.assist_body_rotation
 
-        head_w_norm, head_done, body_assist_error = self.head.compute(
+        head_w_norm, head_done = self.head.compute(
             state,
             dt=dt,
-            movement_command=self.body_command_type,
         )
-        net_drive, diff_drive, body_done = self.movement.compute(
-            state,
-            body_assist_error=body_assist_error,
-        )
+        net_drive, diff_drive, body_done = self.movement.compute(state)
 
         self.body_motion_state = self.movement.motion_state
         self.body_action_done = self.movement.action_done
