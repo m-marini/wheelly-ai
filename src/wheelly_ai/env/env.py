@@ -70,8 +70,9 @@ class WheellyEnv(gym.Env):
         controller (RobotActionController): Closed-loop motion and turret controller.
         observation_space (spaces.Dict): Multi-modal observation space comprising `grid`,
             `lidar`, `aruco`, `aruco_memory`, and `telemetry`.
-        action_space (spaces.Box): Continuous 3D action space `[u_left, u_right, head_w]`
-            normalised to `[-1.0, 1.0]`.
+        action_space (spaces.Box): Continuous 3D action space
+            `[left_speed_norm, right_speed_norm, head_w]` normalised to
+            `[-1.0, 1.0]`.
         physics_substep (int): Cumulative count of executed 10 Hz physics substeps.
         last_telemetry (np.ndarray): Latest 17-element telemetry vector.
         last_telemetry_time (float): Simulation timestamp [s] of the last telemetry update.
@@ -512,18 +513,20 @@ class WheellyEnv(gym.Env):
     ) -> np.ndarray:
         """Filters normalised wheel commands to enforce safety motion inhibits.
 
-        Decomposes differential-drive wheel efforts into net linear drive and
+        Decomposes differential-drive wheel-speed setpoints into net linear speed and
         differential steering components, zeroes out prohibited linear translation
         while preserving in-place turning capability, and reconstructs clamped wheel
         commands.
 
         Args:
-            action: Raw 3-element control vector `[u_left, u_right, head_w]`.
+            action: Raw 3-element control vector
+                `[left_speed_norm, right_speed_norm, head_w]`.
             block_forward: If True, clamps positive net linear drive to zero.
             block_backward: If True, clamps negative net linear drive to zero.
 
         Returns:
-            Safety-filtered `np.float32` action vector `[u_left, u_right, head_w]`.
+            Safety-filtered `np.float32` action vector
+                `[left_speed_norm, right_speed_norm, head_w]`.
         """
         filtered = np.asarray(action, dtype=np.float32).copy()
         u_left, u_right = float(filtered[0]), float(filtered[1])
@@ -827,7 +830,8 @@ class WheellyEnv(gym.Env):
         every 500 ms (2 Hz).
 
         Args:
-            raw_action: Unfiltered 3-element control vector `[u_left, u_right, head_w]`.
+            raw_action: Unfiltered 3-element control vector
+                `[left_speed_norm, right_speed_norm, head_w]`.
 
         Returns:
             A 4-tuple `(collision, front_bumper, rear_bumper, lidar_obs)` reflecting
@@ -909,7 +913,8 @@ class WheellyEnv(gym.Env):
             multiple goal captures within a single inference cycle.
 
         Args:
-            action: Optional continuous action array `[u_left, u_right, head_w]` of
+            action: Optional continuous action array
+                `[left_speed_norm, right_speed_norm, head_w]` of
                 shape `(3,)` with finite values clipped to `[-1.0, 1.0]`.
             use_controller: If True, delegates low-level control to
                 `RobotActionController` instead of applying `action` directly.

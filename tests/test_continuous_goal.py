@@ -21,7 +21,12 @@
 import numpy as np
 
 from wheelly_ai.env.env import WheellyEnv
-from wheelly_ai.env.controller import HeadActionType, MovementActionType
+from wheelly_ai.env.controller import (
+    HeadActionType,
+    MovementActionType,
+    RobotActionController,
+)
+from wheelly_ai.env.physics import RobotPhysics
 
 
 def test_continuous_action_step_does_not_require_discrete_controller():
@@ -147,3 +152,13 @@ def test_movement_and_head_action_types_are_separate():
     assert MovementActionType.HALT.name == "HALT"
     assert HeadActionType.ROTATE_HEAD_RELATIVE.name == "ROTATE_HEAD_RELATIVE"
     assert not hasattr(HeadActionType, "HALT")
+
+
+def test_halt_controller_requests_zero_wheel_speeds():
+    controller = RobotActionController(RobotPhysics())
+    state = np.array([0.0, 0.0, 0.0, 0.1, 0.2, 0.0], dtype=np.float32)
+
+    action, all_done = controller.compute_action(state)
+
+    assert np.array_equal(action[:2], np.zeros(2, dtype=np.float32))
+    assert all_done is False

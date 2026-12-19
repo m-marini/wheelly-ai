@@ -97,11 +97,8 @@ class MovementActionController:
         self.motion_state = 2
         self.action_done = False
 
-    def _compute_angle_pd(self, angle_err: float, curr_w: float) -> float:
-        kp = 2.8
-        kd = 0.85
-        diff_drive = kp * angle_err - kd * (curr_w / self.physics.max_w)
-        return float(np.clip(diff_drive, -1.0, 1.0))
+    def _compute_yaw_speed(self, angle_err: float) -> float:
+        return float(np.clip(2.8 * angle_err, -1.0, 1.0))
 
     def compute(
         self,
@@ -111,10 +108,10 @@ class MovementActionController:
         x, y, theta, curr_v, curr_w, _ = [float(val) for val in state]
 
         if self.command_type == MovementActionType.HALT:
-            net_drive = float(np.clip(-3.0 * (curr_v / self.physics.max_v), -1.0, 1.0))
-            diff_drive = float(np.clip(-2.5 * (curr_w / self.physics.max_w), -1.0, 1.0))
+            net_drive = 0.0
+            diff_drive = 0.0
             if body_assist_error is not None:
-                diff_drive = self._compute_angle_pd(body_assist_error, curr_w)
+                diff_drive = self._compute_yaw_speed(body_assist_error)
             is_stopped = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
             self.motion_state = 0
             self.action_done = bool(is_stopped)
@@ -125,9 +122,9 @@ class MovementActionController:
             dy = float(self.target_point[1]) - y
             dist = float(np.hypot(dx, dy))
             if dist <= self.pos_tolerance:
-                net_drive = float(np.clip(-3.0 * (curr_v / self.physics.max_v), -1.0, 1.0))
-                diff_drive = float(np.clip(-2.5 * (curr_w / self.physics.max_w), -1.0, 1.0))
-                done = abs(curr_v) <= self.vel_tolerance
+                net_drive = 0.0
+                diff_drive = 0.0
+                done = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
                 self.motion_state = 0 if done else (-1 if self.reverse else 1)
                 self.action_done = bool(done)
                 return net_drive, diff_drive, bool(done)
@@ -135,14 +132,13 @@ class MovementActionController:
             bearing = float(np.arctan2(dy, dx))
             desired_heading = _wrap_angle(bearing + np.pi) if self.reverse else bearing
             heading_err = _wrap_angle(desired_heading - theta)
-            diff_drive = self._compute_angle_pd(heading_err, curr_w)
+            diff_drive = self._compute_yaw_speed(heading_err)
             alignment = max(0.0, float(np.cos(heading_err)))
             speed_gain = float(np.clip(dist * 3.5, 0.25, 1.0)) * (alignment ** 2)
-            braking_term = 0.6 * (curr_v / self.physics.max_v)
             direction = -1.0 if self.reverse else 1.0
-            net_drive = float(np.clip(direction * speed_gain - braking_term, -1.0, 1.0))
+            net_drive = float(np.clip(direction * speed_gain, -1.0, 1.0))
             if abs(heading_err) > np.deg2rad(60.0):
-                net_drive = float(np.clip(-2.0 * (curr_v / self.physics.max_v), -0.5, 0.5))
+                net_drive = 0.0
                 self.motion_state = 2
             else:
                 self.motion_state = -1 if self.reverse else 1
@@ -151,19 +147,19 @@ class MovementActionController:
 
         if self.command_type == MovementActionType.ROTATE_TO_ANGLE:
             angle_err = _wrap_angle(self.target_angle - theta)
-            net_drive = float(np.clip(-3.0 * (curr_v / self.physics.max_v), -1.0, 1.0))
+            net_drive = 0.0
             if abs(angle_err) <= self.angle_tolerance and abs(curr_w) <= self.w_tolerance:
-                diff_drive = float(np.clip(-2.5 * (curr_w / self.physics.max_w), -1.0, 1.0))
+                diff_drive = 0.0
                 self.motion_state = 0
                 self.action_done = True
                 return net_drive, diff_drive, True
 
             self.motion_state = 2
             self.action_done = False
-            return net_drive, self._compute_angle_pd(angle_err, curr_w), False
+            return net_drive, self._compute_yaw_speed(angle_err), False
 
-        net_drive = float(np.clip(-3.0 * (curr_v / self.physics.max_v), -1.0, 1.0))
-        diff_drive = float(np.clip(-2.5 * (curr_w / self.physics.max_w), -1.0, 1.0))
+        net_drive = 0.0
+        diff_drive = 0.0
         done = abs(curr_v) <= self.vel_tolerance and abs(curr_w) <= self.w_tolerance
         self.action_done = bool(done)
         return net_drive, diff_drive, bool(done)
@@ -267,7 +263,7 @@ class RobotActionController:
     """Closed-loop motion controller for the Wheelly differential-drive robot.
 
     Translates symbolic high-level chassis and sensor-turret commands into
-    normalised low-level motor thrust and turret angular-velocity commands
+    normalised wheel-speed setpoints and turret angular-velocity commands
     `[u_left, u_right, head_w_norm]` in `[-1.0, 1.0]`. Accounts for chassis
     inertia, wheel track geometry, offset turret kinematics, and mechanical
     travel limits whilst maintaining independent telemetry status flags.
@@ -533,21 +529,6 @@ class RobotActionController:
         head_w_norm = float(np.clip(desired_w / self.physics.max_head_w, -1.0, 1.0))
         return head_w_norm, False
 
-    def _compute_body_angle_pd(self, angle_err: float, curr_w: float) -> float:
-        """Evaluates a proportional-derivative (PD) controller for chassis yaw alignment.
-
-        Args:
-            angle_err: Signed angular error `desired_theta - current_theta` in radians.
-            curr_w: Current chassis yaw rate in rad/s.
-
-        Returns:
-            Normalised differential drive torque in `[-1.0, 1.0]`.
-        """
-        kp = 2.8
-        kd = 0.85
-        diff_drive = kp * angle_err - kd * (curr_w / self.physics.max_w)
-        return float(np.clip(diff_drive, -1.0, 1.0))
-
     def compute_action(self, state: np.ndarray, dt: float = 0.1) -> tuple[np.ndarray, bool]:
         """Computes closed-loop motor and turret commands for the current robot state.
 
@@ -555,9 +536,9 @@ class RobotActionController:
         `MOVE_TO_POINT`, `ROTATE_TO_ANGLE`) and turret command (`ROTATE_HEAD_RELATIVE`,
         `POINT_HEAD_AT`). When `POINT_HEAD_AT` exceeds the
         turret's mechanical stops and `assist_body_rotation` is enabled whilst the
-        chassis is halted, applies differential yaw torque to assist alignment.
-        Updates telemetry status flags and mixes linear and differential efforts into
-        clamped left/right wheel commands.
+        chassis is halted, commands yaw speed to assist alignment.
+        Updates telemetry status flags and converts desired linear and angular
+        velocities into clamped left/right wheel-speed setpoints.
 
         Args:
             state: Current 6-element robot state vector
@@ -566,7 +547,8 @@ class RobotActionController:
 
         Returns:
             A tuple `(action, all_done)` where `action` is a `np.float32` array
-            `[u_left, u_right, head_w_norm]` in `[-1.0, 1.0]` and `all_done` is
+            `[left_speed_norm, right_speed_norm, head_w_norm]` in `[-1.0, 1.0]`
+            and `all_done` is
             True when both chassis and turret objectives are satisfied.
         """
         # Keep the two specialised controllers synchronised with facade state,
@@ -596,7 +578,10 @@ class RobotActionController:
         self.head_control_state = self.head.control_state
         self.head_action_done = self.head.action_done
 
-        u_left = float(np.clip(net_drive - diff_drive, -1.0, 1.0))
-        u_right = float(np.clip(net_drive + diff_drive, -1.0, 1.0))
+        wheel_speed_delta = diff_drive * self.physics.max_w * self.physics.wheel_track / (
+            2.0 * self.physics.max_v
+        )
+        u_left = float(np.clip(net_drive - wheel_speed_delta, -1.0, 1.0))
+        u_right = float(np.clip(net_drive + wheel_speed_delta, -1.0, 1.0))
         self._sync_command_type()
         return np.array([u_left, u_right, head_w_norm], dtype=np.float32), bool(body_done and head_done)

@@ -34,7 +34,9 @@ class RobotPhysics:
         mass (float): Total robot mass in kilograms (default 0.785 kg).
         moment_of_inertia (float): Rotational inertia around the vertical axis
             in kg*m^2.
-        max_wheel_force (float): Peak linear thrust per drive motor in Newtons.
+        max_wheel_force (float): Maximum tangential force per drive wheel in Newtons.
+        wheel_radius (float): Drive-wheel radius in metres.
+        max_wheel_torque (float): Maximum drive-motor torque at the wheel in Nm.
         max_v (float): Terminal linear velocity in m/s under full thrust.
         max_w (float): Terminal angular velocity in rad/s under full differential
             thrust.
@@ -72,6 +74,8 @@ class RobotPhysics:
         bumper_margin: float = 0.005,                   # 5 mm contact protrusion/tolerance
         bumper_deadzone: float = float(np.deg2rad(3)),  # 3 deg dead zone between adjacent bumpers
         friction_threshold: float = 0.1,                # 100 mN static/sliding wheel friction threshold [N]
+        wheel_radius: float = 0.0335,                   # 67 mm wheel diameter
+        max_wheel_torque: float | None = None,
     ):
         """Initialises the physical parameters and viscous damping coefficients.
 
@@ -96,12 +100,25 @@ class RobotPhysics:
                 in radians.
             friction_threshold: Minimum tangential wheel force required to
                 overcome static friction, in Newtons.
+            wheel_radius: Drive-wheel radius in metres.
+            max_wheel_torque: Maximum torque delivered at each drive wheel, in
+                Newton-metres. Defaults to `max_wheel_force * wheel_radius`.
         """
+        if not np.isfinite(wheel_radius) or wheel_radius <= 0.0:
+            raise ValueError("wheel_radius must be a finite positive value")
+        wheel_torque_limit = (
+            max_wheel_force * wheel_radius if max_wheel_torque is None else max_wheel_torque
+        )
+        if not np.isfinite(wheel_torque_limit) or wheel_torque_limit < 0.0:
+            raise ValueError("max_wheel_torque must be a finite non-negative value")
+
         self.robot_radius = robot_radius
         self.wheel_track = wheel_track
         self.mass = mass
         self.moment_of_inertia = moment_of_inertia
-        self.max_wheel_force = max_wheel_force
+        self.wheel_radius = wheel_radius
+        self.max_wheel_torque = wheel_torque_limit
+        self.max_wheel_force = self.max_wheel_torque / self.wheel_radius
 
         self.max_v = max_v
         self.max_w = max_w
@@ -144,15 +161,17 @@ class RobotPhysics:
     def step(self, state: np.ndarray, action: np.ndarray, dt: float = 0.1) -> np.ndarray:
         """Advances the robot's rigid-body state by one integration time step.
 
-        Evaluates linear and rotational accelerations from normalised wheel
-        thrusts, applies viscous damping, clamps velocities to physical limits,
-        and integrates pose using second-order midpoint (trapezoidal) kinematics.
+        Interprets the wheel actions as desired normalised wheel speeds. Computes
+        the wheel torques needed to reach those speeds during this time step,
+        limits each torque to the physical motor maximum, applies friction and
+        viscous damping, then integrates pose using midpoint kinematics.
 
         Args:
             state: Current 6-element state vector
                 `[x, y, theta, v, w, head_angle]`.
             action: Normalised 3-element control vector
-                `[left_motor_force_norm, right_motor_force_norm, head_w_norm]`
+                `[left_wheel_speed_norm, right_wheel_speed_norm, head_w_norm]`.
+                Wheel speed setpoints are fractions of `max_v`; all values are
                 clamped to `[-1.0, 1.0]`.
             dt: Integration step size in seconds (default 0.1 s).
 
@@ -160,11 +179,36 @@ class RobotPhysics:
             Updated 6-element `np.float32` state array
             `[new_x, new_y, new_theta, new_v, new_w, new_head_angle]`.
         """
+        if not np.isfinite(dt) or dt <= 0.0:
+            raise ValueError("dt must be a finite positive value")
+
         x, y, theta, curr_v, curr_w, head_angle = state
 
-        f_left = float(np.clip(action[0], -1.0, 1.0)) * self.max_wheel_force
-        f_right = float(np.clip(action[1], -1.0, 1.0)) * self.max_wheel_force
+        left_speed_target = float(np.clip(action[0], -1.0, 1.0)) * self.max_v
+        right_speed_target = float(np.clip(action[1], -1.0, 1.0)) * self.max_v
         head_w = float(np.clip(action[2], -1.0, 1.0)) * self.max_head_w
+
+        target_v = 0.5 * (left_speed_target + right_speed_target)
+        target_w = (right_speed_target - left_speed_target) / self.wheel_track
+        target_v = float(np.clip(target_v, -self.max_v, self.max_v))
+        target_w = float(np.clip(target_w, -self.max_w, self.max_w))
+
+        # Invert the damped body dynamics to find the forces needed to reach
+        # the requested chassis speeds in this step.
+        acc_v = (target_v - curr_v) / dt
+        acc_w = (target_w - curr_w) / dt
+        net_force = self.mass * acc_v + self.linear_damping * curr_v
+        net_torque = self.moment_of_inertia * acc_w + self.angular_damping * curr_w
+        force_difference = net_torque / (0.5 * self.wheel_track)
+        f_left = 0.5 * (net_force - force_difference)
+        f_right = 0.5 * (net_force + force_difference)
+
+        # Motor torques are saturated independently at the wheel.
+        torque_limit = self.max_wheel_torque
+        torque_left = float(np.clip(f_left * self.wheel_radius, -torque_limit, torque_limit))
+        torque_right = float(np.clip(f_right * self.wheel_radius, -torque_limit, torque_limit))
+        f_left = torque_left / self.wheel_radius
+        f_right = torque_right / self.wheel_radius
 
         # Coulomb/static friction: below the threshold the wheel cannot
         # overcome the resisting force and therefore produces no traction.
