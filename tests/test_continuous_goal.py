@@ -23,6 +23,7 @@ import numpy as np
 from wheelly_ai.env.env import WheellyEnv
 from wheelly_ai.env.controller import (
     HeadActionType,
+    MovementActionController,
     MovementActionType,
     RobotActionController,
 )
@@ -162,3 +163,57 @@ def test_halt_controller_requests_zero_wheel_speeds():
 
     assert np.array_equal(action[:2], np.zeros(2, dtype=np.float32))
     assert all_done is False
+
+
+def test_rotation_completes_inside_angle_tolerance_even_while_turning():
+    movement = MovementActionController(RobotPhysics(), angle_tolerance=0.1)
+    movement.set_rotate_to_angle(0.0)
+    state = np.array([0.0, 0.0, -0.05, 0.0, 0.3, 0.0], dtype=np.float32)
+
+    net_speed, yaw_speed, done = movement.compute(state)
+
+    assert net_speed == 0.0
+    assert yaw_speed == 0.0
+    assert done is True
+
+
+def test_default_rotation_completion_tolerance_is_five_degrees():
+    movement = MovementActionController(RobotPhysics())
+    movement.set_rotate_to_angle(0.0)
+
+    _, speed_within_tolerance, done_within_tolerance = movement.compute(
+        np.array([0.0, 0.0, -np.deg2rad(4.0), 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+    _, speed_outside_tolerance, done_outside_tolerance = movement.compute(
+        np.array([0.0, 0.0, -np.deg2rad(6.0), 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+
+    assert done_within_tolerance is True
+    assert speed_within_tolerance == 0.0
+    assert done_outside_tolerance is False
+    assert speed_outside_tolerance > 0.0
+
+
+def test_rotation_speed_is_proportional_and_capped():
+    max_speed_error = np.deg2rad(30.0)
+    movement = MovementActionController(
+        RobotPhysics(),
+        angle_tolerance=0.01,
+        max_yaw_speed_error=max_speed_error,
+    )
+    movement.set_rotate_to_angle(0.0)
+
+    _, proportional_speed, done = movement.compute(
+        np.array([0.0, 0.0, -max_speed_error / 2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+    _, speed_at_threshold, _ = movement.compute(
+        np.array([0.0, 0.0, -max_speed_error, 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+    _, capped_speed, _ = movement.compute(
+        np.array([0.0, 0.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    )
+
+    assert done is False
+    assert np.isclose(proportional_speed, 0.5, atol=1e-6)
+    assert np.isclose(speed_at_threshold, 1.0, atol=1e-6)
+    assert capped_speed == 1.0

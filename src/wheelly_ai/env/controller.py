@@ -56,15 +56,19 @@ class MovementActionController:
         self,
         physics: RobotPhysics,
         pos_tolerance: float = 0.05,
-        angle_tolerance: float = float(np.deg2rad(2.0)),
+        angle_tolerance: float = float(np.deg2rad(5.0)),
         vel_tolerance: float = 0.015,
         w_tolerance: float = float(np.deg2rad(2.0)),
+        max_yaw_speed_error: float = float(np.deg2rad(30.0)),
     ):
+        if not np.isfinite(max_yaw_speed_error) or max_yaw_speed_error <= 0.0:
+            raise ValueError("max_yaw_speed_error must be a finite positive angle")
         self.physics = physics
         self.pos_tolerance = pos_tolerance
         self.angle_tolerance = angle_tolerance
         self.vel_tolerance = vel_tolerance
         self.w_tolerance = w_tolerance
+        self.max_yaw_speed_error = max_yaw_speed_error
         self.command_type = MovementActionType.HALT
         self.target_point: np.ndarray | None = None
         self.target_angle = 0.0
@@ -98,7 +102,8 @@ class MovementActionController:
         self.action_done = False
 
     def _compute_yaw_speed(self, angle_err: float) -> float:
-        return float(np.clip(2.8 * angle_err, -1.0, 1.0))
+        """Maps angle error to yaw speed, reaching max_w at the configured error."""
+        return float(np.clip(angle_err / self.max_yaw_speed_error, -1.0, 1.0))
 
     def compute(
         self,
@@ -148,7 +153,7 @@ class MovementActionController:
         if self.command_type == MovementActionType.ROTATE_TO_ANGLE:
             angle_err = _wrap_angle(self.target_angle - theta)
             net_drive = 0.0
-            if abs(angle_err) <= self.angle_tolerance and abs(curr_w) <= self.w_tolerance:
+            if abs(angle_err) < self.angle_tolerance:
                 diff_drive = 0.0
                 self.motion_state = 0
                 self.action_done = True
@@ -274,13 +279,15 @@ class RobotActionController:
         pos_tolerance (float): Euclidean distance threshold in metres for
             waypoint arrival (default 0.05 m).
         angle_tolerance (float): Heading error threshold in radians for chassis
-            rotation completion (default 2.0 deg).
+            rotation completion (default 5.0 deg).
         head_tolerance (float): Turret angle error threshold in radians for
             servo alignment completion (default 1.5 deg).
         vel_tolerance (float): Linear speed threshold in m/s below which the
             chassis is considered stationary (default 0.015 m/s).
         w_tolerance (float): Angular speed threshold in rad/s below which
             chassis yaw rate is considered stationary (default 2.0 deg/s).
+        max_yaw_speed_error (float): Absolute heading error in radians at which
+            the commanded yaw speed reaches the physical `max_w` (default 30 deg).
         command_type (MovementActionType | HeadActionType): Primary active command exposed for HUD and
             telemetry reporting.
         body_command_type (MovementActionType): Active chassis movement command.
@@ -308,10 +315,11 @@ class RobotActionController:
         self,
         physics: RobotPhysics,
         pos_tolerance: float = 0.05,                        # 5 cm position arrival threshold
-        angle_tolerance: float = float(np.deg2rad(2.0)),    # 2 deg body heading threshold
+        angle_tolerance: float = float(np.deg2rad(5.0)),    # 5 deg body heading threshold
         head_tolerance: float = float(np.deg2rad(1.5)),     # 1.5 deg turret angle threshold
         vel_tolerance: float = 0.015,                       # 1.5 cm/s stop threshold
         w_tolerance: float = float(np.deg2rad(2.0)),        # 2 deg/s angular stop threshold
+        max_yaw_speed_error: float = float(np.deg2rad(30.0)),
     ):
         """Initialises the closed-loop controller and resets telemetry flags.
 
@@ -322,6 +330,8 @@ class RobotActionController:
             head_tolerance: Angular tolerance in radians for turret angle targets.
             vel_tolerance: Residual linear velocity threshold in m/s for full stop.
             w_tolerance: Residual angular velocity threshold in rad/s for full stop.
+            max_yaw_speed_error: Absolute heading error in radians at which the
+                commanded yaw speed reaches the physical `max_w`.
         """
         self.physics = physics
         self.pos_tolerance = pos_tolerance
@@ -329,12 +339,14 @@ class RobotActionController:
         self.head_tolerance = head_tolerance
         self.vel_tolerance = vel_tolerance
         self.w_tolerance = w_tolerance
+        self.max_yaw_speed_error = max_yaw_speed_error
         self.movement = MovementActionController(
             physics,
             pos_tolerance=pos_tolerance,
             angle_tolerance=angle_tolerance,
             vel_tolerance=vel_tolerance,
             w_tolerance=w_tolerance,
+            max_yaw_speed_error=max_yaw_speed_error,
         )
         self.head = HeadActionController(
             physics,
