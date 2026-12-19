@@ -36,9 +36,11 @@ class WheellyEnv(gym.Env):
 
     Models a 2D indoor navigation and SLAM task with asynchronous, multi-rate
     subsystems:
-    - Low-level physics, collision, and LiDAR safety inhibit loop at 10 Hz (`dt`).
-    - Telemetry packet broadcast at 2 Hz (`telemetry_period`).
-    - High-level policy inference and command watchdog at 1 Hz (`inference_period`).
+    - Low-level physics, collision, and LiDAR safety inhibit loop with maximum
+      integration step `dt`.
+    - Telemetry packet broadcast according to `telemetry_period` on the robot clock.
+    - High-level policy inference and command watchdog according to
+      `inference_period` on the robot clock.
 
     Supports both episodic tasks (terminating upon reaching the target landmark)
     and continuous non-episodic tasks (relocating the goal in-place upon arrival).
@@ -60,8 +62,6 @@ class WheellyEnv(gym.Env):
         telemetry_period (float): Telemetry transmission interval in seconds (default 0.5 s).
         inference_period (float): High-level policy step and watchdog timeout in seconds
             (default 1.0 s).
-        telemetry_interval_substeps (int): Number of physics substeps per telemetry packet.
-        inference_substeps (int): Number of physics substeps per policy inference cycle.
         max_steps (int): Maximum number of inference cycles before episode truncation.
         render_mode (str | None): Active rendering mode (`'human'` or `None`).
         physics (RobotPhysics): Rigid-body kinematics, dynamics, and bumper contact model.
@@ -73,20 +73,20 @@ class WheellyEnv(gym.Env):
         action_space (spaces.Box): Continuous 3D action space
             `[left_speed_norm, right_speed_norm, head_w]` normalised to
             `[-1.0, 1.0]`.
-        physics_substep (int): Cumulative count of executed 10 Hz physics substeps.
+        physics_substep (int): Cumulative count of physics integration substeps.
+        robot_time (float): Monotonic simulated robot time in seconds.
         last_telemetry (np.ndarray): Latest 17-element telemetry vector.
         last_telemetry_time (float): Simulation timestamp [s] of the last telemetry update.
+        last_command_time (float | None): Robot-clock timestamp of the last command.
         telemetry_updated (bool): Flag indicating whether telemetry refreshed during the
             current inference cycle.
         detected_aruco_memory (dict[int, dict]): Persistent 1-to-1 spatial memory mapping
             each unique marker ID to its filtered world coordinates, positional variance,
             visibility counters, and timestamps.
         cycle_aruco_detections (dict[int, float]): Markers observed during the current
-            1000 ms cycle mapped to their latest relative bearing [rad].
+            inference interval mapped to their latest relative bearing [rad].
         cycle_forgotten_markers (list[int]): Marker IDs pruned from `detected_aruco_memory`
             during the current inference cycle.
-        command_received_this_cycle (bool): Flag tracking whether a high-level command
-            refreshed the watchdog within the current 1000 ms window.
         watchdog_triggered (bool): True if the 1 Hz watchdog halted the robot and centred
             the turret due to command timeout.
         quit_requested (bool): Set to True when the user closes the Pygame window.
@@ -105,9 +105,9 @@ class WheellyEnv(gym.Env):
         goal_reached_radius: float = 0.25,
         relocate_goal_on_reach: bool = True,
         front_lidar_stop_dist: float = 0.20,  # 20 cm safety threshold for front LiDAR motion inhibit
-        dt: float = 0.1,                      # low-level physics & safety loop step [s] (100 ms -> 10 Hz)
-        telemetry_period: float = 0.5,        # telemetry transmission interval [s] (500 ms -> 2 Hz)
-        inference_period: float = 1.0,        # high-level policy / command watchdog timeout [s] (1000 ms -> 1 Hz)
+        dt: float = 0.1,                      # maximum physics integration step [s]
+        telemetry_period: float = 0.5,        # telemetry transmission interval [s]
+        inference_period: float = 1.0,        # policy interval and command timeout [s]
         aruco_miss_threshold: int = 5,        # consecutive missed camera frames when looking directly at a landmark before forgetting
         max_steps: int = 400,                 # maximum number of inference/decision cycles
         render_mode: str | None = None,
@@ -126,9 +126,9 @@ class WheellyEnv(gym.Env):
                 than terminating the episode (continuous RL mode).
             front_lidar_stop_dist: Front LiDAR safety threshold in metres below which
                 forward velocity commands are inhibited.
-            dt: Physics and safety loop integration step in seconds (10 Hz).
-            telemetry_period: Interval between telemetry packet updates in seconds (2 Hz).
-            inference_period: Decision cycle duration and watchdog timeout in seconds (1 Hz).
+            dt: Maximum physics and safety loop integration step in seconds.
+            telemetry_period: Interval between telemetry packet updates in robot-clock seconds.
+            inference_period: Decision interval and watchdog timeout in robot-clock seconds.
             aruco_miss_threshold: Number of consecutive negative frames inside the camera
                 FOV required to forget a previously memorised marker.
             max_steps: Maximum inference cycles before truncating the episode.
@@ -143,16 +143,19 @@ class WheellyEnv(gym.Env):
         self.relocate_goal_on_reach = bool(relocate_goal_on_reach)
         self.front_lidar_stop_dist = front_lidar_stop_dist
         self.aruco_miss_threshold = max(1, int(aruco_miss_threshold))
+        for name, value in (
+            ("dt", dt),
+            ("telemetry_period", telemetry_period),
+            ("inference_period", inference_period),
+        ):
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be a finite positive value")
 
         # Multi-rate timing configuration:
-        # - Physics & safety blocks: 100 ms (10 Hz)
-        # - Telemetry packet transmission: 500 ms (2 Hz)
-        # - Policy inference & command watchdog timeout: 1000 ms (1 Hz -> 10 physics substeps)
+        # All subsystem deadlines are measured against the simulated robot clock.
         self.dt = dt
         self.telemetry_period = telemetry_period
         self.inference_period = inference_period
-        self.telemetry_interval_substeps = max(1, int(round(telemetry_period / dt)))
-        self.inference_substeps = max(1, int(round(inference_period / dt)))
 
         self.max_steps = max_steps
         self.render_mode = render_mode
@@ -178,13 +181,13 @@ class WheellyEnv(gym.Env):
         )
         self.controller = RobotActionController(self.physics)
 
-        # Observation dictionary delivered to the inference engine at each 1000 ms tick:
+        # Observation dictionary delivered to the inference engine at each inference deadline:
         # - grid: (2, 69, 69) egocentric SLAM occupancy map + goal Gaussian
         # - lidar: (2, 3) latest dual-LiDAR reading
         # - aruco: (max_aruco_markers, 3) currently visible unique-ID markers [detected, id_norm, rel_angle_norm]
         # - aruco_memory: (max_aruco_markers, 5) persistent 1-to-1 memory indexed by unique marker ID:
         #   [seen_ever (0/1), marker_id_norm, est_x_norm, est_y_norm, recency_norm]
-        # - telemetry: (17,) latest 500 ms telemetry packet
+        # - telemetry: (17,) latest telemetry packet
         self.observation_space = spaces.Dict({
             "grid": spaces.Box(0.0, 1.0, shape=(2, self.sensors.grid_size, self.sensors.grid_size), dtype=np.float32),
             "lidar": spaces.Box(-1.0, 1.0, shape=(self.sensors.num_rays, 3), dtype=np.float32),
@@ -194,9 +197,11 @@ class WheellyEnv(gym.Env):
         })
         self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
 
-        self.physics_substep: int = 0
+        self.        physics_substep: int = 0
+        self.robot_time: float = 0.0
         self.last_telemetry: np.ndarray = np.zeros(17, dtype=np.float32)
         self.last_telemetry_time: float = 0.0
+        self.next_telemetry_time: float = telemetry_period
         self.telemetry_updated: bool = False
 
         # Persistent 1-to-1 landmark memory (strictly one physical marker per unique ID):
@@ -207,7 +212,7 @@ class WheellyEnv(gym.Env):
         #   "var": float,           # positional uncertainty variance [m^2]
         #   "rel_angle": float,     # last observed angle relative to camera optical axis [rad]
         #   "last_seen_time": float,# simulation timestamp [s]
-        #   "seen_count": int,      # number of positive 10 Hz frames
+        #   "seen_count": int,      # number of positive physics frames
         #   "miss_count": int,      # consecutive negative observations when expected inside FOV
         #   "visible_now": bool,    # True if seen in the latest substep
         # }
@@ -215,8 +220,8 @@ class WheellyEnv(gym.Env):
         self.cycle_aruco_detections: dict[int, float] = {}
         self.cycle_forgotten_markers: list[int] = []
 
-        # Watchdog state: if no command is refreshed within 1000 ms, robot halts and centres head to front (0 rad)
-        self.command_received_this_cycle: bool = False
+        # Watchdog state: commands expire according to robot-clock elapsed time.
+        self.last_command_time: float | None = None
         self.watchdog_triggered: bool = False
 
         # Window / simulation termination flag on pygame.QUIT
@@ -227,7 +232,7 @@ class WheellyEnv(gym.Env):
     def set_movement_command(self, command: MovementActionType | str, **kwargs) -> None:
         """Sets only the chassis movement command, preserving any active turret command.
 
-        Refreshes the 1000 ms watchdog timer upon invocation.
+        Refreshes the watchdog timestamp on the robot clock.
 
         Args:
             command: Chassis motion identifier (`HALT`, `MOVE_TO_POINT`, or
@@ -258,14 +263,14 @@ class WheellyEnv(gym.Env):
         else:
             raise ValueError(f"Unsupported movement command: {command}")
 
-        self.command_received_this_cycle = True
+        self.last_command_time = self.robot_time
         self.watchdog_triggered = False
 
     def set_head_command(self, command: HeadActionType | str, **kwargs) -> None:
         """Sets only the sensor turret command, preserving any active chassis movement command.
 
-        Synchronises the composite controller command type and refreshes the 1000 ms
-        watchdog timer.
+        Synchronises the composite controller command type and refreshes the watchdog
+        timestamp on the robot clock.
 
         Args:
             command: Turret control identifier (`ROTATE_HEAD_RELATIVE` or
@@ -294,16 +299,31 @@ class WheellyEnv(gym.Env):
             raise ValueError(f"Unsupported head command: {command}")
 
         self.controller._sync_command_type()
-        self.command_received_this_cycle = True
+        self.last_command_time = self.robot_time
         self.watchdog_triggered = False
 
+    def _check_command_watchdog(self) -> bool:
+        """Halts the robot when the last command expires on the robot clock."""
+        expired = (
+            self.last_command_time is None
+            or self.robot_time - self.last_command_time + 1e-12 >= self.inference_period
+        )
+        if expired:
+            if not self.watchdog_triggered:
+                self.controller.set_halt(centre_head=True)
+            self.watchdog_triggered = True
+        else:
+            self.watchdog_triggered = False
+        return expired
+
     def step_command(self):
-        """Advances the environment by one 1000 ms inference cycle using the internal controller.
+        """Advances the environment through one robot-clock inference interval.
 
         If a command was dispatched via `set_movement_command()` or
         `set_head_command()` prior to calling this method, the controller executes it
-        across the 10 physics substeps. Otherwise, the 1 Hz safety watchdog halts the
-        robot and centres the turret forward (0.0 rad).
+        during the interval. The fixed physics step may carry simulation time past the
+        deadline. The watchdog halts the robot and centres the turret when the command
+        age reaches `inference_period`.
 
         Returns:
             tuple[dict, float, bool, bool, dict]: Standard Gymnasium step tuple
@@ -459,7 +479,7 @@ class WheellyEnv(gym.Env):
             Dictionary mapping each memorised marker ID (`int`) to its rounded
             state metadata (`dict`).
         """
-        sim_time = round(self.physics_substep * self.dt, 6)
+        sim_time = self.robot_time
         result: dict[int, dict] = {}
         for m_id in sorted(self.detected_aruco_memory.keys()):
             entry = self.detected_aruco_memory[m_id]
@@ -734,13 +754,14 @@ class WheellyEnv(gym.Env):
         super().reset(seed=seed)
         self.current_step = 0
         self.physics_substep = 0
+        self.robot_time = 0.0
         self.quit_requested = False
         self.mapper.reset()
         self.controller.reset()
         self.detected_aruco_memory.clear()
         self.cycle_aruco_detections.clear()
         self.cycle_forgotten_markers.clear()
-        self.command_received_this_cycle = False
+        self.last_command_time = None
         self.watchdog_triggered = False
 
         obs_list = []
@@ -786,9 +807,10 @@ class WheellyEnv(gym.Env):
         )
         self._update_aruco_memory(x, y, theta, head_angle, sim_time=0.0)
 
-        # Transmit initial telemetry packet at t = 0.0 s
+        # Initialise the telemetry schedule and packet at robot time t = 0.0 s.
         self.last_telemetry = self._sample_fresh_telemetry()
         self.last_telemetry_time = 0.0
+        self.next_telemetry_time = self.telemetry_period
         self.telemetry_updated = True
 
         return self._get_obs(lidar_obs=init_lidar), {}
@@ -796,8 +818,8 @@ class WheellyEnv(gym.Env):
     def _get_obs(self, lidar_obs: np.ndarray | None = None):
         """Assembles the multi-modal observation dictionary for the policy network.
 
-        Combines the current 10 Hz SLAM grid, LiDAR scan, and ArUco detections with
-        the persistent ArUco memory tensor and the latest 2 Hz telemetry packet.
+        Combines the latest SLAM grid, LiDAR scan, and ArUco detections with
+        the persistent ArUco memory tensor and the latest telemetry packet.
 
         Args:
             lidar_obs: Optional pre-computed LiDAR reading from the latest substep.
@@ -808,7 +830,7 @@ class WheellyEnv(gym.Env):
             `aruco`, `aruco_memory`, `telemetry`).
         """
         x, y, theta, _, _, head_angle = self.state
-        sim_time = round(self.physics_substep * self.dt, 6)
+        sim_time = self.robot_time
         if lidar_obs is None:
             lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
 
@@ -820,14 +842,16 @@ class WheellyEnv(gym.Env):
             "telemetry": self.last_telemetry.copy(),
         }
 
-    def _step_physics_once(self, raw_action: np.ndarray) -> tuple[bool, bool, bool, np.ndarray]:
-        """Executes a single 100 ms (10 Hz) low-level physics, safety, SLAM, and sensor substep.
+    def _step_physics_once(
+        self, raw_action: np.ndarray
+    ) -> tuple[bool, bool, bool, np.ndarray]:
+        """Executes one timed low-level physics, safety, SLAM, and sensor substep.
 
         Applies motion-inhibit filtering, integrates rigid-body dynamics while preventing
         residual linear momentum from penetrating blocked directions, resolves chassis
         collisions, updates LiDAR and mechanical bumper safety flags, refreshes the
         occupancy grid and ArUco landmark memory, and broadcasts a telemetry packet
-        every 500 ms (2 Hz).
+        whenever its robot-clock deadline is reached.
 
         Args:
             raw_action: Unfiltered 3-element control vector
@@ -838,7 +862,6 @@ class WheellyEnv(gym.Env):
             post-step contact states and the latest LiDAR scan.
         """
         self.physics_substep += 1
-        sim_time = round(self.physics_substep * self.dt, 6)
 
         safe_action = self._apply_motion_blocks(raw_action, self.block_forward, self.block_backward)
 
@@ -870,6 +893,8 @@ class WheellyEnv(gym.Env):
         else:
             self.state = next_state
 
+        self.robot_time += self.dt
+        sim_time = self.robot_time
         lidar_obs = self.sensors.compute_lidar(x, y, theta, head_angle, self.obstacles, self.world_size)
         front_bumper, rear_bumper = self.physics.get_bumpers(x, y, theta, self.obstacles, self.world_size)
         self.block_forward, self.block_backward = self._compute_motion_blocks(
@@ -885,13 +910,13 @@ class WheellyEnv(gym.Env):
         )
         self._update_aruco_memory(x, y, theta, head_angle, sim_time=sim_time)
 
-        # Transmit a new telemetry packet every 500 ms (every 5 physics substeps)
-        if (self.physics_substep % self.telemetry_interval_substeps) == 0:
+        # Telemetry deadlines use the robot clock, independent of substep count.
+        if self.robot_time + 1e-12 >= self.next_telemetry_time:
             self.last_telemetry = self._sample_fresh_telemetry()
             self.last_telemetry_time = sim_time
+            while self.next_telemetry_time <= self.robot_time + 1e-12:
+                self.next_telemetry_time += self.telemetry_period
             self.telemetry_updated = True
-        else:
-            self.telemetry_updated = False
 
         if self.render_mode == "human" and not self.quit_requested:
             self.render()
@@ -899,12 +924,13 @@ class WheellyEnv(gym.Env):
         return collision, front_bumper, rear_bumper, lidar_obs
 
     def step(self, action: np.ndarray | None = None, use_controller: bool = False):
-        """Advances the simulation by one 1000 ms inference cycle (10 physics substeps).
+        """Advances the simulation to the next inference deadline on the robot clock.
 
-        Watchdog behaviour:
-            If neither a raw `action` nor a movement/head command was received during
-            this 1000 ms cycle, the robot automatically triggers `HALT` and centres
-            the turret to 0.0 rad (front).
+        Timing behaviour:
+            Physics advances to the next inference deadline on the robot clock.
+            It uses full physics steps, so inference may occur up to one physics
+            step after the configured interval. Commands expire according to their
+            age on the robot clock.
 
         Continuous task behaviour:
             Whenever the robot enters `robot_radius + goal_reached_radius` of the target,
@@ -927,28 +953,28 @@ class WheellyEnv(gym.Env):
                 contains non-finite values (`NaN` or `inf`).
         """
         self.current_step += 1
+        self.telemetry_updated = False
         self.cycle_aruco_detections.clear()
         self.cycle_forgotten_markers.clear()
 
         has_new_raw_action = (not use_controller) and (action is not None)
-        has_new_command = self.command_received_this_cycle
-        self.command_received_this_cycle = False
-
-        if not has_new_raw_action and not has_new_command:
-            self.controller.set_halt(centre_head=True)
-            self.watchdog_triggered = True
-            active_use_controller = True
-        else:
-            self.watchdog_triggered = False
-            active_use_controller = bool(use_controller or action is None)
-
-        if not active_use_controller and action is not None:
+        raw_action = None
+        if has_new_raw_action:
             raw_action = np.asarray(action, dtype=np.float32)
             if raw_action.shape != (3,) or not np.all(np.isfinite(raw_action)):
                 raise ValueError(
                     f"Continuous action must be a finite float32 array with shape (3,), got {raw_action.shape}"
                 )
             raw_action = np.clip(raw_action, -1.0, 1.0)
+            self.last_command_time = self.robot_time
+
+        command_expired = self._check_command_watchdog()
+        if command_expired:
+            active_use_controller = True
+        else:
+            active_use_controller = bool(use_controller or action is None)
+
+        if not active_use_controller and raw_action is not None:
             u_left, u_right, head_w = (
                 float(raw_action[0]),
                 float(raw_action[1]),
@@ -981,16 +1007,22 @@ class WheellyEnv(gym.Env):
         relocated_marker_position: tuple[float, float] | None = None
         lidar_obs = None
 
-        for _ in range(self.inference_substeps):
+        inference_deadline = self.robot_time + self.inference_period
+        while self.robot_time + 1e-12 < inference_deadline:
+            if self._check_command_watchdog():
+                active_use_controller = True
+
             if active_use_controller:
                 sub_action, _ = self.controller.compute_action(self.state, dt=self.dt)
             else:
-                sub_action = action
+                sub_action = raw_action
 
             collision, front_bumper, rear_bumper, lidar_obs = self._step_physics_once(sub_action)
             any_collision = any_collision or collision
             any_front_bumper = any_front_bumper or front_bumper
             any_rear_bumper = any_rear_bumper or rear_bumper
+            if self._check_command_watchdog():
+                active_use_controller = True
 
             if self.quit_requested:
                 break
@@ -1017,7 +1049,7 @@ class WheellyEnv(gym.Env):
 
         terminated = bool(self.quit_requested)
         truncated = bool(self.current_step >= self.max_steps)
-        sim_time = round(self.physics_substep * self.dt, 6)
+        sim_time = round(self.robot_time, 6)
 
         info = {
             "sim_time": sim_time,
@@ -1215,7 +1247,7 @@ class WheellyEnv(gym.Env):
         )
 
         # HUD overlay showing each action's progress, clocks, and memorised ArUco count
-        sim_time = self.physics_substep * self.dt
+        sim_time = self.robot_time
         wdg_tag = " | WDG:TIMEOUT" if self.watchdog_triggered else ""
         body_status = "RUNNING" if not self.controller.body_action_done else "DONE"
         head_status = "RUNNING" if not self.controller.head_action_done else "DONE"
