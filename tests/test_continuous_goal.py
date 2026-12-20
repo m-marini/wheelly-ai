@@ -119,12 +119,12 @@ def test_grid_observation_contains_only_occupancy():
     env.close()
 
 
-def test_continuous_action_step_does_not_require_discrete_controller():
+def test_macro_action_step_dispatches_movement_and_head_behaviors():
     env = WheellyEnv(num_obstacles=0, num_aruco_markers=1, max_steps=20)
     env.reset(seed=7)
 
     observation, reward, terminated, truncated, info = env.step(
-        np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        np.array([0, 0], dtype=np.int64)
     )
 
     assert observation["lidar"].shape == (2, 3)
@@ -278,7 +278,7 @@ def test_reaching_marker_relocates_it_without_ending_episode():
     env.state[:2] = goal_marker[1:] + support_normal * 0.2
 
     _, reward, terminated, truncated, info = env.step(
-        np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        np.array([0, 0], dtype=np.int64)
     )
 
     goal_marker = next(row for row in env.aruco_markers if int(row[0]) == 10)
@@ -301,16 +301,17 @@ def test_reaching_marker_relocates_it_without_ending_episode():
     env.close()
 
 
-def test_continuous_action_shape_is_validated():
+def test_macro_action_shape_is_validated():
     env = WheellyEnv(num_obstacles=0)
     env.reset(seed=3)
 
+    assert env.action_space.nvec.tolist() == [16, 9]
     try:
-        env.step(np.array([0.0, 0.0], dtype=np.float32))
+        env.step(np.array([0.0, 0.0, 0.0], dtype=np.float32))
     except ValueError as error:
-        assert "shape (3,)" in str(error)
+        assert "shape (2,)" in str(error)
     else:
-        raise AssertionError("Invalid continuous action was accepted")
+        raise AssertionError("Invalid macro action was accepted")
     finally:
         env.close()
 

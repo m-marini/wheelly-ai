@@ -367,7 +367,10 @@ class WheellyEnv(gym.Env):
             ),
             "telemetry": spaces.Box(-1.0, 1.0, shape=(self.telemetry_size,), dtype=np.float32),
         })
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
+        self.action_space = spaces.MultiDiscrete(
+            [len(MovementBehaviourType), len(HeadBehaviorType)],
+            dtype=np.int64,
+        )
 
         self.        physics_substep: int = 0
         self.robot_time: float = 0.0
@@ -1301,9 +1304,9 @@ class WheellyEnv(gym.Env):
             multiple goal captures within a single inference cycle.
 
         Args:
-            action: Optional continuous action array
-                `[left_speed_norm, right_speed_norm, head_w]` of
-                shape `(3,)` with finite values clipped to `[-1.0, 1.0]`.
+            action: Optional macro-action array `[movement_macro, head_macro]`.
+                Both values are indices of `MovementBehaviourType` and
+                `HeadBehaviorType`, respectively.
             use_controller: If True, delegates low-level control to
                 `RobotActionController` instead of applying `action` directly.
             stop_on_behavior_event: If True, returns after a movement or head behavior
@@ -1313,8 +1316,8 @@ class WheellyEnv(gym.Env):
             A standard Gymnasium 5-tuple `(observation, reward, terminated, truncated, info)`.
 
         Raises:
-            ValueError: If a continuous `action` is provided without shape `(3,)` or
-                contains non-finite values (`NaN` or `inf`).
+            ValueError: If `action` is not a finite integer pair containing valid
+                movement and head macro indices.
         """
         self.current_step += 1
         self.telemetry_updated = False
@@ -1335,47 +1338,39 @@ class WheellyEnv(gym.Env):
         movement_behavior_event = False
         head_behavior_event = False
 
-        has_new_raw_action = (not use_controller) and (action is not None)
-        raw_action = None
-        if has_new_raw_action:
-            raw_action = np.asarray(action, dtype=np.float32)
-            if raw_action.shape != (3,) or not np.all(np.isfinite(raw_action)):
+        has_new_macro_action = (not use_controller) and (action is not None)
+        macro_action = None
+        if has_new_macro_action:
+            macro_action = np.asarray(action)
+            if macro_action.shape != (2,) or not np.all(np.isfinite(macro_action)):
                 raise ValueError(
-                    f"Continuous action must be a finite float32 array with shape (3,), got {raw_action.shape}"
+                    f"Macro action must be a finite integer array with shape (2,), got {macro_action.shape}"
                 )
-            raw_action = np.clip(raw_action, -1.0, 1.0)
+            if not np.all(macro_action == np.floor(macro_action)):
+                raise ValueError(
+                    f"Macro action must contain integer indices, got {macro_action}"
+                )
+            movement_index = int(macro_action[0])
+            head_index = int(macro_action[1])
+            if not (0 <= movement_index < len(MovementBehaviourType)):
+                raise ValueError(f"Invalid movement macro index: {movement_index}")
+            if not (0 <= head_index < len(HeadBehaviorType)):
+                raise ValueError(f"Invalid head macro index: {head_index}")
+            try:
+                self.set_movement_behavior(MovementBehaviourType(movement_index))
+            except ValueError:
+                self.set_movement_behavior(MovementBehaviourType.HALT)
+            try:
+                self.set_head_action(HeadBehaviorType(head_index))
+            except ValueError:
+                self.set_head_action(HeadBehaviorType.CONTINUE)
             self.last_command_time = self.robot_time
 
         command_expired = self._check_command_watchdog()
         if command_expired:
             active_use_controller = True
         else:
-            active_use_controller = bool(use_controller or action is None)
-
-        if not active_use_controller and raw_action is not None:
-            u_left, u_right, head_w = (
-                float(raw_action[0]),
-                float(raw_action[1]),
-                float(raw_action[2]),
-            )
-            net_drive = 0.5 * (u_left + u_right)
-            diff_drive = 0.5 * (u_right - u_left)
-            if abs(net_drive) > 0.05:
-                self.controller.body_motion_state = 1 if net_drive > 0.0 else -1
-                self.controller.body_action_done = False
-            elif abs(diff_drive) > 0.05:
-                self.controller.body_motion_state = 2
-                self.controller.body_action_done = False
-            else:
-                self.controller.body_motion_state = 0
-                self.controller.body_action_done = True
-
-            if abs(head_w) > 0.05:
-                self.controller.head_control_state = 1
-                self.controller.head_action_done = False
-            else:
-                self.controller.head_control_state = 0
-                self.controller.head_action_done = True
+            active_use_controller = bool(use_controller or action is None or macro_action is not None)
 
         any_collision = False
         any_front_bumper = False
@@ -1396,7 +1391,7 @@ class WheellyEnv(gym.Env):
                 scan_sample_ready = self.behavior.head_scan_sample_ready()
                 head_sample_ready = self.behavior.head_behavior_sample_ready()
             else:
-                sub_action = raw_action
+                sub_action = np.zeros(3, dtype=np.float32)
                 scan_sample_ready = False
                 head_sample_ready = False
 

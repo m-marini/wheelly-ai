@@ -77,7 +77,8 @@ def main() -> None:
     )
     envs.reset(seed=seed)
     observations, _ = envs.reset(seed=seed)
-    model = WheellyActorCritic(envs.single_observation_space, action_dim=3)
+    macro_nvec = tuple(int(size) for size in envs.single_action_space.nvec)
+    model = WheellyActorCritic(envs.single_observation_space, action_dim=macro_nvec)
     ppo_config = PPOConfig(
         learning_rate=float(train_config.get("learning_rate", 3e-4)),
         gamma=float(train_config.get("gamma", 0.99)),
@@ -116,7 +117,7 @@ def main() -> None:
             num_steps=rollout_steps,
             num_envs=num_envs,
             observation_space=envs.single_observation_space,
-            action_dim=3,
+            action_dim=len(macro_nvec),
             device=device,
         )
         last_rollout_dones = np.zeros(num_envs, dtype=np.float32)
@@ -189,7 +190,7 @@ def main() -> None:
             "environment": env_config,
             "training": train_config,
             "observation_space": envs.single_observation_space,
-            "action_dim": 3,
+            "action_dim": macro_nvec,
         }
         torch.save(checkpoint, args.checkpoint_dir / "latest.pt")
 

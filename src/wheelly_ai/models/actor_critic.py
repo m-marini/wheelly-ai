@@ -12,7 +12,7 @@ class WheellyActorCritic(nn.Module):
     def __init__(
         self,
         observation_space,
-        action_dim: int,
+        action_dim: int | list[int] | tuple[int, ...],
         grid_channels: int = 32,
         hidden_dim: int = 256,
     ) -> None:
@@ -47,15 +47,25 @@ class WheellyActorCritic(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.Tanh(),
         )
-        self.actor = nn.Linear(hidden_dim, action_dim)
         self.critic = nn.Linear(hidden_dim, 1)
         self.action_dim = action_dim
         self.grid_size = grid_size
+        self.is_discrete = not isinstance(action_dim, int)
 
-        initial_std = 0.6
-        self.log_std = nn.Parameter(
-            torch.full((action_dim,), float(torch.log(torch.tensor(initial_std))))
-        )
+        if self.is_discrete:
+            self.action_dims = tuple(int(size) for size in action_dim)
+            self.actor = nn.ModuleList([
+                nn.Linear(hidden_dim, size)
+                for size in self.action_dims
+            ])
+            self.log_std = None
+        else:
+            self.action_dims = None
+            self.actor = nn.Linear(hidden_dim, int(action_dim))
+            initial_std = 0.6
+            self.log_std = nn.Parameter(
+                torch.full((int(action_dim),), float(torch.log(torch.tensor(initial_std))))
+            )
 
     def encode(self, observations: Mapping[str, Tensor]) -> Tensor:
         grid = observations["grid"].float()
@@ -70,10 +80,14 @@ class WheellyActorCritic(nn.Module):
         )
         return self.fusion(features)
 
-    def forward(self, observations: Mapping[str, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(self, observations: Mapping[str, Tensor]) -> tuple[Tensor, Tensor | None, Tensor]:
         features = self.encode(observations)
-        mean = torch.tanh(self.actor(features))
         value = self.critic(features).squeeze(-1)
+        if self.is_discrete:
+            logits = torch.cat([head(features) for head in self.actor], dim=-1)
+            return logits, None, value
+
+        mean = torch.tanh(self.actor(features))
         std = torch.exp(self.log_std).expand_as(mean)
         return mean, std, value
 
@@ -82,7 +96,25 @@ class WheellyActorCritic(nn.Module):
         observations: Mapping[str, Tensor],
         deterministic: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        mean, std, value = self.forward(observations)
+        output, std, value = self.forward(observations)
+        if self.is_discrete:
+            offsets = 0
+            actions = []
+            log_probs = torch.zeros(output.shape[0], device=output.device)
+            for size in self.action_dims:
+                logits = output[:, offsets:offsets + size]
+                distribution = torch.distributions.Categorical(logits=logits)
+                action = distribution.probs.argmax(dim=-1) if deterministic else distribution.sample()
+                if deterministic:
+                    log_prob = torch.zeros(output.shape[0], device=output.device)
+                else:
+                    log_prob = distribution.log_prob(action)
+                log_probs = log_probs + log_prob
+                actions.append(action)
+                offsets += size
+            return torch.stack(actions, dim=-1), log_probs, value
+
+        mean = output
         if deterministic:
             action = mean
             log_prob = torch.zeros(mean.shape[0], device=mean.device)

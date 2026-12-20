@@ -34,7 +34,7 @@ def test_inference_interval_uses_robot_clock_without_shortening_physics_step():
     )
     env.reset(seed=1)
 
-    _, _, _, _, info = env.step(np.zeros(3, dtype=np.float32))
+    _, _, _, _, info = env.step(np.zeros(2, dtype=np.int64))
 
     assert info["sim_time"] == 1.2
     assert info["physics_substep"] == 4
@@ -54,12 +54,12 @@ def test_telemetry_schedule_uses_absolute_robot_clock_deadlines():
     )
     env.reset(seed=2)
 
-    env.step(np.zeros(3, dtype=np.float32))
-    _, _, _, _, info = env.step(np.zeros(3, dtype=np.float32))
+    env.step(np.zeros(2, dtype=np.int64))
+    _, _, _, _, info = env.step(np.zeros(2, dtype=np.int64))
     assert info["telemetry_updated"] is True
     assert np.isclose(env.last_telemetry_time, 0.4)
 
-    _, _, _, _, info = env.step(np.zeros(3, dtype=np.float32))
+    _, _, _, _, info = env.step(np.zeros(2, dtype=np.int64))
     assert info["telemetry_updated"] is True
     assert np.isclose(env.last_telemetry_time, 0.6)
     env.close()

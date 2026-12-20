@@ -164,21 +164,34 @@ class PPOAgent:
                     name: tensor[minibatch]
                     for name, tensor in observations.items()
                 }
-                mean, std, value = self.model(batch_observations)
-                distribution = torch.distributions.Normal(mean, std)
-                unbounded_actions = torch.atanh(
-                    actions[minibatch].clamp(-0.999999, 0.999999)
-                )
-                log_prob = (
-                    distribution.log_prob(unbounded_actions)
-                    - torch.log(
-                        torch.clamp(
-                            1.0 - actions[minibatch] * actions[minibatch],
-                            min=1e-6,
-                        )
+                output, std, value = self.model(batch_observations)
+                if getattr(self.model, "is_discrete", False):
+                    offsets = 0
+                    log_prob = torch.zeros(minibatch.shape[0], device=self.device)
+                    entropy = torch.zeros((), device=self.device)
+                    for head_index, size in enumerate(self.model.action_dims):
+                        logits = output[:, offsets:offsets + size]
+                        distribution = torch.distributions.Categorical(logits=logits)
+                        selected = actions[minibatch, head_index].long()
+                        log_prob = log_prob + distribution.log_prob(selected)
+                        entropy = entropy + distribution.entropy().mean()
+                        offsets += size
+                else:
+                    mean = output
+                    distribution = torch.distributions.Normal(mean, std)
+                    unbounded_actions = torch.atanh(
+                        actions[minibatch].clamp(-0.999999, 0.999999)
                     )
-                ).sum(dim=-1)
-                entropy = distribution.entropy().sum(dim=-1).mean()
+                    log_prob = (
+                        distribution.log_prob(unbounded_actions)
+                        - torch.log(
+                            torch.clamp(
+                                1.0 - actions[minibatch] * actions[minibatch],
+                                min=1e-6,
+                            )
+                        )
+                    ).sum(dim=-1)
+                    entropy = distribution.entropy().sum(dim=-1).mean()
                 ratio = torch.exp(log_prob - old_log_probs[minibatch])
                 unclipped = ratio * advantages[minibatch]
                 clipped = torch.clamp(
