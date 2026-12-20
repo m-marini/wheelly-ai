@@ -16,6 +16,10 @@ dependencies = [
     "onnxruntime",
     "pyyaml",
     "tensorboard",
+    "protobuf",
+    "grpcio-tools",
+    "paho-mqtt",
+    "reactivex"
 ]
 
 [project.optional-dependencies]
