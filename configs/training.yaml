@@ -1,0 +1,24 @@
+environment:
+  world_size: 14.0
+  num_obstacles: 8
+  num_aruco_markers: 4
+  goal_marker_id: 10
+  goal_reached_radius: 0.25
+  relocate_goal_on_reach: true
+  inference_period: 1.0
+  max_steps: 400
+
+training:
+  num_envs: 8
+  num_steps: 128
+  total_timesteps: 100000
+  learning_rate: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_ratio: 0.2
+  value_coef: 0.5
+  entropy_coef: 0.01
+  max_grad_norm: 0.5
+  update_epochs: 4
+  minibatch_size: 256
+  seed: 42
